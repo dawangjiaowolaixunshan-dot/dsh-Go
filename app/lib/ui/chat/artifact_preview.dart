@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:video_player/video_player.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../l10n/l10n.dart';
 import '../../media/gallery.dart' show imageProviderBytes;
@@ -74,6 +75,7 @@ String _extensionOf(String path) {
 enum PreviewMode {
   image,
   video,
+  html,
   pdf,
 
   /// Converted to PDF by the Host.
@@ -96,6 +98,7 @@ enum PreviewMode {
 PreviewMode previewModeOf(String path, {bool officeToPdf = false}) {
   final ext = _extensionOf(path);
   if (_videoExtensions.contains(ext)) return PreviewMode.video;
+  if (ext == 'html' || ext == 'htm' || ext == 'xhtml') return PreviewMode.html;
   if (ext == 'xlsx' || ext == 'xlsm') return PreviewMode.workbook;
   if (ext == 'csv' || ext == 'tsv') return PreviewMode.table;
   if (isOfficePath(path)) {
@@ -457,9 +460,21 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     // Only Office files depend on the connection (can the Host convert?).
     final office = isOfficePath(_artifact.path);
     final convert = office && ref.watch(artifactFilesProvider).canConvertOffice;
-    var mode = previewModeOf(_artifact.path, officeToPdf: convert);
-    if (mode == PreviewMode.table && _asText) mode = PreviewMode.text;
+    final rawMode = previewModeOf(_artifact.path, officeToPdf: convert);
+    var mode = rawMode;
+    if ((mode == PreviewMode.table || mode == PreviewMode.html) && _asText) mode = PreviewMode.text;
     if (mode == PreviewMode.workbook && _asPdf) mode = PreviewMode.office;
+
+    final htmlToggleAction = rawMode == PreviewMode.html
+        ? GlassIconButton(
+            icon: _asText ? Icons.public_rounded : Icons.code_rounded,
+            tooltip: _asText
+                ? (AppLocale.isEnglish ? 'Web preview' : '网页预览')
+                : (AppLocale.isEnglish ? 'View source' : '查看源码'),
+            onPressed: () => setState(() => _asText = !_asText),
+          )
+        : null;
+    final pageActions = [?htmlToggleAction, ..._actions];
 
     if (mode == PreviewMode.image && (!_gone || _images.length > 1)) {
       final artifact = _artifact;
@@ -512,7 +527,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
         revision: _revision,
         gone: _gone,
         where: _where(),
-        actions: _actions,
+        actions: pageActions,
         onOpen: _openElsewhere,
       );
     }
@@ -521,6 +536,14 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
       body = PreviewNotice(icon: AppIcons.delete, title: l10n.viewArtifactMissing);
     } else {
       body = switch (mode) {
+        PreviewMode.html => _HtmlPreview(
+          key: ValueKey('html-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onOpen: _openElsewhere,
+          onViewSource: () => setState(() => _asText = true),
+        ),
         PreviewMode.video => _VideoPreview(
           key: ValueKey('video-$_revision'),
           sessionId: widget.sessionId,
@@ -567,7 +590,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
       title: _artifact.name,
       metaIsPath: _artifact.description == null,
       meta: [_artifact.description ?? _where(), if (_artifact.bytes != null) formatBytes(_artifact.bytes!)].join(' · '),
-      actions: _actions,
+      actions: pageActions,
       child: body,
     );
   }
@@ -2194,5 +2217,123 @@ class _VideoPlayerSurfaceState extends State<_VideoPlayerSurface> {
         ],
       ),
     );
+  }
+}
+
+/// Interactive in-app HTML preview using [WebViewController].
+/// Materializes the file via the existing encrypted file channel and loads it
+/// directly as a rendered web page (with a quick fallback to source view).
+class _HtmlPreview extends ConsumerStatefulWidget {
+  const _HtmlPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    required this.onOpen,
+    required this.onViewSource,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final VoidCallback? onOpen;
+  final VoidCallback onViewSource;
+
+  @override
+  ConsumerState<_HtmlPreview> createState() => _HtmlPreviewState();
+}
+
+class _HtmlPreviewState extends ConsumerState<_HtmlPreview> {
+  static const _maxHtmlBytes = 32 * 1024 * 1024; // 32 MiB
+
+  WebViewController? _controller;
+  Object? _error;
+  bool _loading = true;
+  double? _downloadFraction;
+  int _loadEpoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_HtmlPreview old) {
+    super.didUpdateWidget(old);
+    if (old.artifact.path != widget.artifact.path || old.revision != widget.revision) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    final epoch = ++_loadEpoch;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+        _downloadFraction = null;
+      });
+    }
+    try {
+      final path = await _absolute(ref, widget.sessionId, widget.artifact);
+      final file = await ref.read(artifactFilesProvider).materialize(
+        widget.sessionId,
+        path,
+        maxBytes: _maxHtmlBytes,
+        onProgress: (fraction) {
+          if (!mounted || epoch != _loadEpoch) return;
+          setState(() => _downloadFraction = fraction?.clamp(0.0, 1.0));
+        },
+      );
+      if (!mounted || epoch != _loadEpoch) return;
+
+      final controller = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setBackgroundColor(Colors.white);
+      await controller.loadFile(file.path);
+      if (!mounted || epoch != _loadEpoch) return;
+      setState(() {
+        _controller = controller;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || epoch != _loadEpoch) return;
+      setState(() {
+        _error = e;
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isEn = AppLocale.isEnglish;
+    if (_loading) {
+      final pct = _downloadFraction == null ? '' : ' ${(_downloadFraction! * 100).round()}%';
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(value: _downloadFraction),
+            const SizedBox(height: 12),
+            Text(
+              isEn ? 'Loading HTML preview$pct...' : '正在加载网页预览$pct…',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      );
+    }
+    if (_error != null || _controller == null) {
+      return PreviewNotice(
+        icon: Icons.public_off_rounded,
+        title: isEn ? 'HTML preview failed' : '网页渲染失败',
+        message: '$_error',
+        actionLabel: isEn ? 'View source' : '查看源码',
+        onAction: widget.onViewSource,
+      );
+    }
+    return WebViewWidget(controller: _controller!);
   }
 }
