@@ -1326,6 +1326,11 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
     final prompt = branchable && widget.onResend != null
         ? regenerablePrompt(ref.read(chatProvider(widget.sessionId)), item)
         : null;
+    final s = ref.read(chatProvider(widget.sessionId));
+    final idx = s.items.lastIndexWhere((e) => e is AssistantChatItem && e.id == item.id);
+    final hasUserReplyAfter =
+        idx >= 0 && s.items.skip(idx + 1).any((e) => e is UserChatItem);
+    final canQuickReply = !hasUserReplyAfter && s.pending.isEmpty;
     final message = AssistantMessage(
       item: item,
       showActions: showActions,
@@ -1334,12 +1339,13 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
       onRegenerate: prompt == null ? null : () => _regenerate(item, prompt),
       regenerating: _regeneratingId == item.id,
       onQuote: widget.onQuote == null ? null : _quote,
+      onQuickReply: canQuickReply ? (text) => chat.send(text) : null,
+      onQuickFill: canQuickReply && widget.onEditPrompt != null ? widget.onEditPrompt : null,
       footnote: footnote == null ? null : _footnote(footnote),
     );
     // Always in a scope, so a reply that grows a visual block keeps its
     // State; only replies that carry one pay for working out whether it can
     // still be answered.
-    final s = ref.read(chatProvider(widget.sessionId));
     return DshUiScope(
       sessionId: widget.sessionId,
       messageId: item.id,

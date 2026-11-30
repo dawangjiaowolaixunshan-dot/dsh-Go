@@ -30,7 +30,12 @@ Future<Workspace?> addWorkspace(BuildContext context) async {
   final l10n = context.l10n;
   final container = ProviderScope.containerOf(context, listen: false);
   final messenger = ScaffoldMessenger.maybeOf(context);
-  final path = await showDirectoryPicker(context, title: l10n.remoteWorkspaceAdd, confirmLabel: l10n.commonAdd);
+  final path = await showDirectoryPicker(
+    context,
+    title: l10n.remoteWorkspaceAdd,
+    confirmLabel: l10n.commonAdd,
+    allowCreateOnConfirm: true,
+  );
   if (path == null) return null;
   try {
     final workspace = await container.read(workspacesProvider.notifier).add(path);

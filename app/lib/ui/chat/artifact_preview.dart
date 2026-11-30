@@ -13,6 +13,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:video_player/video_player.dart';
 
 import '../../l10n/l10n.dart';
 import '../../media/gallery.dart' show imageProviderBytes;
@@ -49,9 +50,12 @@ const _tableRows = 5000;
 /// XLSX parsed on the phone up to this size (the official preview's limit).
 const _workbookBytes = 16 * 1024 * 1024;
 
-/// Remote images and PDFs are fetched for a preview up to these sizes.
+/// Remote images, PDFs and videos are fetched for a preview up to these sizes.
 const _remoteImageBytes = 32 * 1024 * 1024;
 const _remotePdfBytes = 64 * 1024 * 1024;
+const _remoteVideoBytes = 256 * 1024 * 1024;
+
+const _videoExtensions = {'mp4', 'mov', 'm4v', 'webm', 'mkv', '3gp'};
 
 /// [path] 所在的目录;没有目录部分时为 null(交给会话的工作目录)。
 String? _folderOf(String path) {
@@ -69,6 +73,7 @@ String _extensionOf(String path) {
 /// How a file is shown.
 enum PreviewMode {
   image,
+  video,
   pdf,
 
   /// Converted to PDF by the Host.
@@ -90,6 +95,7 @@ enum PreviewMode {
 /// Unknown types try text: a binary file then says it can't be previewed.
 PreviewMode previewModeOf(String path, {bool officeToPdf = false}) {
   final ext = _extensionOf(path);
+  if (_videoExtensions.contains(ext)) return PreviewMode.video;
   if (ext == 'xlsx' || ext == 'xlsm') return PreviewMode.workbook;
   if (ext == 'csv' || ext == 'tsv') return PreviewMode.table;
   if (isOfficePath(path)) {
@@ -515,6 +521,13 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
       body = PreviewNotice(icon: AppIcons.delete, title: l10n.viewArtifactMissing);
     } else {
       body = switch (mode) {
+        PreviewMode.video => _VideoPreview(
+          key: ValueKey('video-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onOpen: _openElsewhere,
+        ),
         PreviewMode.pdf || PreviewMode.office => _PdfPreview(
           key: ValueKey(mode),
           sessionId: widget.sessionId,
@@ -1863,6 +1876,322 @@ class _PdfPageState extends State<_PdfPage> {
             semanticLabel: l10n.viewArtifactPage(widget.index + 1),
           );
         },
+      ),
+    );
+  }
+}
+
+class _VideoPreview extends ConsumerStatefulWidget {
+  const _VideoPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    this.onOpen,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final VoidCallback? onOpen;
+
+  @override
+  ConsumerState<_VideoPreview> createState() => _VideoPreviewState();
+}
+
+class _VideoPreviewState extends ConsumerState<_VideoPreview> {
+  File? _file;
+  Object? _error;
+  double? _progress;
+  int _token = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_VideoPreview old) {
+    super.didUpdateWidget(old);
+    if (old.revision != widget.revision || old.artifact.path != widget.artifact.path) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    final token = ++_token;
+    setState(() {
+      _error = null;
+      _progress = null;
+    });
+    final files = ref.read(artifactFilesProvider);
+    try {
+      final target = await _absolute(ref, widget.sessionId, widget.artifact);
+      final file = await files.materialize(
+        widget.sessionId,
+        target,
+        maxBytes: _remoteVideoBytes,
+        onProgress: (p) {
+          if (!mounted || token != _token) return;
+          setState(() => _progress = p);
+        },
+      );
+      if (!mounted || token != _token) return;
+      setState(() {
+        _file = file;
+        _error = null;
+        _progress = 1.0;
+      });
+    } catch (error) {
+      if (!mounted || token != _token) return;
+      setState(() => _error = error);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    if (_file case final file?) {
+      return _VideoPlayerSurface(key: ValueKey(file.path), file: file, onOpen: widget.onOpen);
+    }
+    if (_error case final error?) {
+      final problem = _problemOf(error);
+      return PreviewNotice(
+        glyph: FileGlyph(name: widget.artifact.name, size: 56),
+        title: problem.title,
+        message: problem.message,
+        actionLabel: problem.fix == _Fix.open
+            ? l10n.commonOpenWith
+            : problem.fix == _Fix.retry
+                ? l10n.commonRetry
+                : null,
+        onAction: problem.fix == _Fix.open
+            ? widget.onOpen
+            : problem.fix == _Fix.retry
+                ? _load
+                : null,
+      );
+    }
+    final pct = _progress != null ? '${(_progress! * 100).clamp(0, 100).round()}%' : null;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox.square(
+              dimension: 36,
+              child: CircularProgressIndicator(value: _progress, strokeWidth: 3),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              pct != null ? '正在加载视频 ($pct)…' : '正在加载视频…',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _VideoPlayerSurface extends StatefulWidget {
+  const _VideoPlayerSurface({super.key, required this.file, this.onOpen});
+
+  final File file;
+  final VoidCallback? onOpen;
+
+  @override
+  State<_VideoPlayerSurface> createState() => _VideoPlayerSurfaceState();
+}
+
+class _VideoPlayerSurfaceState extends State<_VideoPlayerSurface> {
+  static const _speeds = [1.0, 1.5, 2.0, 0.5];
+
+  late final VideoPlayerController _controller;
+  bool _ready = false;
+  Object? _initError;
+  bool _muted = false;
+  int _speedIdx = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = VideoPlayerController.file(widget.file);
+    _controller.addListener(_onTick);
+    unawaited(_init());
+  }
+
+  Future<void> _init() async {
+    try {
+      await _controller.initialize();
+      await _controller.setLooping(false);
+      await _controller.play();
+      if (!mounted) return;
+      setState(() => _ready = true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _initError = e);
+    }
+  }
+
+  void _onTick() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onTick);
+    unawaited(_controller.dispose());
+    super.dispose();
+  }
+
+  String _fmtDuration(Duration d) {
+    final totalSec = d.inSeconds;
+    final h = totalSec ~/ 3600;
+    final m = (totalSec % 3600) ~/ 60;
+    final s = totalSec % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
+  }
+
+  Future<void> _togglePlay() async {
+    final value = _controller.value;
+    if (value.isPlaying) {
+      await _controller.pause();
+    } else {
+      if (value.duration > Duration.zero && value.position >= value.duration) {
+        await _controller.seekTo(Duration.zero);
+      }
+      await _controller.play();
+    }
+  }
+
+  Future<void> _toggleMute() async {
+    _muted = !_muted;
+    await _controller.setVolume(_muted ? 0.0 : 1.0);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _cycleSpeed() async {
+    _speedIdx = (_speedIdx + 1) % _speeds.length;
+    await _controller.setPlaybackSpeed(_speeds[_speedIdx]);
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    if (_initError != null) {
+      return PreviewNotice(
+        icon: Icons.videocam_off_outlined,
+        title: '视频解码失败',
+        message: '$_initError',
+        actionLabel: l10n.commonOpenWith,
+        onAction: widget.onOpen,
+      );
+    }
+    if (!_ready) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2.5));
+    }
+    final value = _controller.value;
+    final durationMs = value.duration.inMilliseconds.clamp(1, 1 << 30);
+    final posMs = value.position.inMilliseconds.clamp(0, durationMs);
+    final aspect = value.aspectRatio > 0 ? value.aspectRatio : 16 / 9;
+
+    return ColoredBox(
+      color: Colors.black,
+      child: Column(
+        children: [
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _togglePlay,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  Center(
+                    child: AspectRatio(
+                      aspectRatio: aspect,
+                      child: VideoPlayer(_controller),
+                    ),
+                  ),
+                  if (!value.isPlaying)
+                    Container(
+                      width: 64,
+                      height: 64,
+                      decoration: const BoxDecoration(
+                        color: Colors.black54,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 42),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          SafeArea(
+            top: false,
+            child: Container(
+              color: const Color(0xCC121418),
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 3,
+                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                      activeTrackColor: Colors.white,
+                      inactiveTrackColor: Colors.white24,
+                      thumbColor: Colors.white,
+                    ),
+                    child: Slider(
+                      value: posMs.toDouble(),
+                      min: 0,
+                      max: durationMs.toDouble(),
+                      onChanged: (v) {
+                        unawaited(_controller.seekTo(Duration(milliseconds: v.round())));
+                      },
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      IconButton(
+                        onPressed: _togglePlay,
+                        icon: Icon(
+                          value.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                          color: Colors.white,
+                        ),
+                      ),
+                      Text(
+                        '${_fmtDuration(value.position)} / ${_fmtDuration(value.duration)}',
+                        style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: _cycleSpeed,
+                        child: Text(
+                          '${_speeds[_speedIdx]}x',
+                          style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: _toggleMute,
+                        icon: Icon(
+                          _muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
