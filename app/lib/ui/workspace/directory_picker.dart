@@ -34,10 +34,15 @@ import 'workspace_format.dart';
 
 /// Picks a folder on the active host; null when dismissed. [confirmLabel]
 /// is the verb on the browser's button (「添加」 → 「添加「dsh-app」」).
+/// When [allowCreateOnConfirm] is true (e.g. adding a workspace whose host
+/// creates missing folders on `workspace/create`), users can still name a new
+/// child folder inside the current directory even when the remote tunnel does
+/// not expose `directoryPicker/createDirectory`.
 Future<String?> showDirectoryPicker(
   BuildContext context, {
   String? title,
   String? confirmLabel,
+  bool allowCreateOnConfirm = false,
   void Function(ModalRoute<Object?> route, Route<dynamic>? nextRoute)? onRouteChanged,
 }) {
   final l10n = context.l10n;
@@ -48,6 +53,7 @@ Future<String?> showDirectoryPicker(
     builder: (_) => DirectoryLocationsSheet(
       title: title ?? l10n.remoteDirectoryPickerTitle,
       confirmLabel: confirmLabel ?? l10n.remoteDirectoryChoose,
+      allowCreateOnConfirm: allowCreateOnConfirm,
       onRouteChanged: onRouteChanged,
     ),
   );
@@ -95,20 +101,55 @@ List<DirectoryShortcut> directoryShortcuts({required bool local, required bool p
       ],
     ];
   }
+  final remoteHome = _inferRemoteHome(workingDir);
   return [
-    DirectoryShortcut(AppIcons.home, appL10n.remoteDirectoryHome, null, subtitle: '~'),
+    DirectoryShortcut(AppIcons.home, appL10n.remoteDirectoryHome, null, subtitle: remoteHome ?? '~'),
     if (workingDir != null && workingDir.isNotEmpty)
       DirectoryShortcut(AppIcons.defaultFolder, appL10n.remoteDirectoryDefault, workingDir, subtitle: workingDir),
+    if (remoteHome != null) ...[
+      DirectoryShortcut(
+        AppIcons.document,
+        AppLocale.isEnglish ? 'Documents' : '文稿 (Documents)',
+        '$remoteHome/Documents',
+        subtitle: '~/Documents',
+      ),
+      DirectoryShortcut(
+        AppIcons.folder,
+        AppLocale.isEnglish ? 'Desktop' : '桌面 (Desktop)',
+        '$remoteHome/Desktop',
+        subtitle: '~/Desktop',
+      ),
+      DirectoryShortcut(
+        AppIcons.downloads,
+        AppLocale.isEnglish ? 'Downloads' : '下载 (Downloads)',
+        '$remoteHome/Downloads',
+        subtitle: '~/Downloads',
+      ),
+    ],
   ];
+}
+
+final _posixHomeRe = RegExp(r'^(/Users/[^/]+|/home/[^/]+)(?:/|$)');
+
+String? _inferRemoteHome(String? workingDir) {
+  if (workingDir == null || workingDir.isEmpty) return null;
+  return _posixHomeRe.firstMatch(workingDir)?.group(1);
 }
 
 /// The picker's first step (a sheet): places to start, recent places,
 /// 「输入路径」.
 class DirectoryLocationsSheet extends ConsumerWidget {
-  const DirectoryLocationsSheet({super.key, required this.title, required this.confirmLabel, this.onRouteChanged});
+  const DirectoryLocationsSheet({
+    super.key,
+    required this.title,
+    required this.confirmLabel,
+    this.allowCreateOnConfirm = false,
+    this.onRouteChanged,
+  });
 
   final String title;
   final String confirmLabel;
+  final bool allowCreateOnConfirm;
   final void Function(ModalRoute<Object?> route, Route<dynamic>? nextRoute)? onRouteChanged;
 
   @override
@@ -129,7 +170,12 @@ class DirectoryLocationsSheet extends ConsumerWidget {
     Future<void> browse(String? path) async {
       final navigator = Navigator.of(context);
       final route = _DirectoryPickerRoute<String>(
-        builder: (_) => DirectoryBrowserPage(start: path, confirmLabel: confirmLabel, onRouteChanged: onRouteChanged),
+        builder: (_) => DirectoryBrowserPage(
+          start: path,
+          confirmLabel: confirmLabel,
+          allowCreateOnConfirm: allowCreateOnConfirm,
+          onRouteChanged: onRouteChanged,
+        ),
         onRouteChanged: onRouteChanged,
       );
       onRouteChanged?.call(route, null);
@@ -244,20 +290,35 @@ Future<String?> askFolderPath(
   return path.length > 1 && path.endsWith('/') ? path.substring(0, path.length - 1) : path;
 }
 
+/// Joins a child folder name onto [parent], matching its separator style.
+String _joinChildPath(String parent, String child) {
+  final name = child.trim();
+  if (parent.endsWith('/') || parent.endsWith(r'\')) return '$parent$name';
+  final sep = parent.contains(r'\') && !parent.contains('/') ? r'\' : '/';
+  return '$parent$sep$name';
+}
+
 /// Asks for a new folder's name.
 Future<String?> askFolderName(
   BuildContext context, {
   required String parentName,
+  String? caption,
+  String? confirm,
   void Function(ModalRoute<Object?> route, Route<dynamic>? nextRoute)? onRouteChanged,
 }) => showTextPrompt(
   context,
   title: context.l10n.remoteDirectoryNewFolder,
-  caption: context.l10n.remoteDirectoryParentCaption(parentName),
+  caption: caption ?? context.l10n.remoteDirectoryParentCaption(parentName),
   hint: context.l10n.remoteDirectoryFolderName,
-  confirm: context.l10n.commonCreate,
+  confirm: confirm ?? context.l10n.commonCreate,
   maxLength: 120,
   onRouteChanged: onRouteChanged,
-  validate: folderNameProblem,
+  validate: (v) {
+    final problem = folderNameProblem(v);
+    if (problem != null) return problem;
+    if (v.trim().contains(r'\')) return context.l10n.remoteDirectoryInvalidName;
+    return null;
+  },
 );
 
 /// A breadcrumb for display.
@@ -287,11 +348,18 @@ String levelTitle(DirectoryLevel level, {required bool local}) {
 /// The full-page browser: one level of the host's folders at a time.
 /// Pops with the chosen folder's path.
 class DirectoryBrowserPage extends ConsumerStatefulWidget {
-  const DirectoryBrowserPage({super.key, this.start, this.confirmLabel, this.onRouteChanged});
+  const DirectoryBrowserPage({
+    super.key,
+    this.start,
+    this.confirmLabel,
+    this.allowCreateOnConfirm = false,
+    this.onRouteChanged,
+  });
 
   /// Folder to open first; null opens the host's home folder.
   final String? start;
   final String? confirmLabel;
+  final bool allowCreateOnConfirm;
   final void Function(ModalRoute<Object?> route, Route<dynamic>? nextRoute)? onRouteChanged;
 
   @override
@@ -354,18 +422,40 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
     final level = _level;
     final client = _client;
     if (level == null || client == null) return;
+    final canCreate = client.canCreateDirectories;
+    if (!canCreate && !widget.allowCreateOnConfirm) return;
     final local = ref.read(activeConnectionProvider).value?.isLocal ?? true;
+    final parentName = levelTitle(level, local: local);
+    final createOnConfirm = !canCreate && widget.allowCreateOnConfirm;
     final name = await askFolderName(
       context,
-      parentName: levelTitle(level, local: local),
+      parentName: parentName,
+      caption: createOnConfirm
+          ? (AppLocale.isEnglish
+                ? 'Will be created inside "$parentName" and added as a workspace'
+                : '将新建在「$parentName」内，确认后直接设为工作区')
+          : null,
+      confirm: createOnConfirm ? (AppLocale.isEnglish ? 'Create & Add' : '新建并添加') : null,
       onRouteChanged: widget.onRouteChanged,
     );
     if (name == null || !mounted) return;
+    if (createOnConfirm) {
+      Navigator.of(context).pop(_joinChildPath(level.path, name));
+      return;
+    }
     try {
       final created = await client.createDirectory(level.path, name);
       if (!mounted) return;
       await _open(created);
     } catch (e) {
+      // Graceful fallback for older remote hosts that have not enabled
+      // `directoryPicker/createDirectory` yet: let `workspace/create` mkdir it.
+      if (widget.allowCreateOnConfirm &&
+          e is DshRemoteException &&
+          (e.code == 'METHOD_NOT_ALLOWED' || e.code == 'gateway/method-not-found')) {
+        if (mounted) Navigator.of(context).pop(_joinChildPath(level.path, name));
+        return;
+      }
       if (mounted) _toast(workspaceErrorText(e, fallback: context.l10n.remoteDirectoryErrCreate));
     }
   }
@@ -379,15 +469,41 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
     final title = level == null ? l10n.remoteDirectoryPickerTitle : levelTitle(level, local: local);
     final confirmLabel = widget.confirmLabel ?? l10n.remoteDirectoryChoose;
     final canCreate = conn?.client.canCreateDirectories ?? false;
+    final showNewFolder = level != null && (canCreate || widget.allowCreateOnConfirm);
+    final typedStart = widget.start;
 
     final Widget body;
     if (level == null && _error != null) {
       final unavailable =
           _error is DshRemoteException && (_error as DshRemoteException).code == WorkspaceErrors.pickerUnavailable;
+      final canCreateMissingStart =
+          !unavailable &&
+          widget.allowCreateOnConfirm &&
+          typedStart != null &&
+          typedStart.isNotEmpty &&
+          (_error is DshRemoteException &&
+              ((_error as DshRemoteException).code == WorkspaceErrors.notFound ||
+                  (_error as DshRemoteException).code == WorkspaceErrors.unreadable));
       body = FeatureMessage(
         icon: AppIcons.noFolder,
-        title: workspaceErrorText(_error!),
-        action: unavailable ? null : (l10n.commonRetry, () => _open(widget.start, record: false)),
+        title: canCreateMissingStart
+            ? (AppLocale.isEnglish
+                  ? 'Folder "${folderName(typedStart)}" does not exist yet'
+                  : '文件夹「${folderName(typedStart)}」还不存在')
+            : workspaceErrorText(_error!),
+        body: canCreateMissingStart
+            ? (AppLocale.isEnglish
+                  ? 'Create it on the host and add it as a workspace directly.'
+                  : '可以直接在电脑上新建此文件夹并设为工作区：$typedStart')
+            : null,
+        action: canCreateMissingStart
+            ? (
+                AppLocale.isEnglish
+                    ? 'Create & Add "${folderName(typedStart)}"'
+                    : '新建并添加「${folderName(typedStart)}」',
+                () => Navigator.of(context).pop(typedStart),
+              )
+            : (unavailable ? null : (l10n.commonRetry, () => _open(widget.start, record: false))),
       );
     } else if (level == null) {
       body = const QuietSpinner();
@@ -406,7 +522,7 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
       key: ValueKey(level?.path),
       title: title,
       actions: [
-        if (canCreate && level != null)
+        if (showNewFolder)
           GlassIconButton(icon: AppIcons.newFolder, tooltip: l10n.remoteDirectoryNewFolder, onPressed: _newFolder),
       ],
       slivers: [
@@ -426,6 +542,15 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
       ],
     );
 
+    final confirmButton = FilledButton(
+      onPressed: level == null || _busy ? null : () => Navigator.of(context).pop(level.path),
+      child: Text(
+        level == null ? confirmLabel : l10n.remoteDirectoryConfirmFolder(confirmLabel, title),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
+
     return PopScope(
       canPop: _history.isEmpty,
       onPopInvokedWithResult: (didPop, _) {
@@ -439,14 +564,19 @@ class _DirectoryBrowserPageState extends ConsumerState<DirectoryBrowserPage> {
             right: 0,
             bottom: 0,
             child: FormBottomBar(
-              child: FilledButton(
-                onPressed: level == null || _busy ? null : () => Navigator.of(context).pop(level.path),
-                child: Text(
-                  level == null ? confirmLabel : l10n.remoteDirectoryConfirmFolder(confirmLabel, title),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
+              child: showNewFolder
+                  ? Row(
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _busy ? null : _newFolder,
+                          icon: const Icon(AppIcons.newFolder, size: 18),
+                          label: Text(AppLocale.isEnglish ? 'New folder' : '新建子文件夹'),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(child: confirmButton),
+                      ],
+                    )
+                  : confirmButton,
             ),
           ),
         ],
