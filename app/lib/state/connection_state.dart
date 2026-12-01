@@ -368,9 +368,10 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
     final link = ref.read(hostLinkProvider(host));
     if (link == null) return;
     final phase = link.status.phase;
-    // A link still retrying on its own just skips its wait.
-    if (phase != HostLinkPhase.reconnecting && (phase == HostLinkPhase.failed || state.hasError)) {
-      ref.invalidateSelf();
+    // If stuck in a stalled initial connect or failed state, rebuild a fresh link.
+    if (phase == HostLinkPhase.connecting ||
+        (phase != HostLinkPhase.reconnecting && (phase == HostLinkPhase.failed || state.hasError))) {
+      ref.invalidate(hostLinkProvider(host));
     } else {
       link.retry();
     }
