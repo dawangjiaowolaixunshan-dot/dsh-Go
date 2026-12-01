@@ -585,8 +585,52 @@ class _FolderSliver extends ConsumerWidget {
     final files = entries.length - folders;
     final clock = now();
     final local = ref.watch(artifactFilesProvider.select((f) => f.isLocal));
+    final recentFiles = rel.isEmpty
+        ? ([
+              for (final e in entries)
+                if (e.type == DshWorkspaceEntryType.file && dir.times[e.name] != null) e,
+            ]..sort((a, b) => dir.times[b.name]!.compareTo(dir.times[a.name]!)))
+            .take(5)
+            .toList()
+        : const <DshWorkspaceEntry>[];
     return SliverMainAxisGroup(
       slivers: [
+        if (recentFiles.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    AppLocale.isEnglish ? 'Recently modified' : '最近修改',
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  SizedBox(
+                    height: 36,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: recentFiles.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 8),
+                      itemBuilder: (context, idx) {
+                        final item = recentFiles[idx];
+                        return ActionChip(
+                          avatar: const Icon(Icons.history_rounded, size: 15),
+                          label: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => onFile(item.name, item.size),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         WorkspaceCardSliver(
           count: entries.length,
           itemBuilder: (context, i) {
