@@ -419,13 +419,41 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     }
   }
 
+  static const _resumeProbeTimeout = Duration(seconds: 4);
+  bool _probing = false;
+
+  Future<void> _probeAndRecover(DshClient client) async {
+    if (_probing || _closed || !identical(_client, client)) return;
+    _probing = true;
+    try {
+      final alive = await backend
+          .probe(client)
+          .timeout(_resumeProbeTimeout, onTimeout: () => false)
+          .catchError((_) => false);
+      if (alive || _closed || !identical(_client, client)) return;
+      if (_status.phase != HostLinkPhase.connected) return;
+      // The OS froze or dropped the socket while backgrounded: recover immediately
+      // instead of leaving a half-open zombie tunnel until the user kills the app.
+      if (backend.reconnect(client)) {
+        _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
+        return;
+      }
+      _client = null;
+      unawaited(client.close().catchError((_) {}));
+      _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
+      unawaited(open().then((_) {}, onError: (_) {}));
+    } finally {
+      _probing = false;
+    }
+  }
+
   @override
   void kick() {
     if (_closed) return;
     if (_status.phase == HostLinkPhase.connected) {
       // The tunnel's health check would notice a dead network only later.
       final client = _client;
-      if (client != null) unawaited(backend.probe(client).then((_) {}, onError: (_) {}));
+      if (client != null) unawaited(_probeAndRecover(client));
     } else if (_status.phase == HostLinkPhase.reconnecting) {
       // Cut the wait short: our retry loop's, the relay client's own, or
       // connect afresh when that client is gone.
