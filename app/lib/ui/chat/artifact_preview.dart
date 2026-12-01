@@ -8,11 +8,15 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:video_player/video_player.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../l10n/l10n.dart';
 import '../../media/gallery.dart' show imageProviderBytes;
@@ -21,6 +25,7 @@ import '../../state/artifacts.dart';
 import '../../state/image_snapshots.dart';
 import '../../state/sheet_files.dart';
 import '../../state/workspace_state.dart';
+import '../../update/installer.dart';
 import '../common/capsule_chip.dart';
 import '../files/file_glyph.dart';
 import '../files/table_view.dart';
@@ -49,9 +54,12 @@ const _tableRows = 5000;
 /// XLSX parsed on the phone up to this size (the official preview's limit).
 const _workbookBytes = 16 * 1024 * 1024;
 
-/// Remote images and PDFs are fetched for a preview up to these sizes.
+/// Remote images, PDFs and videos are fetched for a preview up to these sizes.
 const _remoteImageBytes = 32 * 1024 * 1024;
 const _remotePdfBytes = 64 * 1024 * 1024;
+const _remoteVideoBytes = 256 * 1024 * 1024;
+
+const _videoExtensions = {'mp4', 'mov', 'm4v', 'webm', 'mkv', '3gp'};
 
 /// [path] 所在的目录;没有目录部分时为 null(交给会话的工作目录)。
 String? _folderOf(String path) {
@@ -66,9 +74,17 @@ String _extensionOf(String path) {
   return dot <= 0 ? '' : name.substring(dot + 1);
 }
 
+const _audioExtensions = {'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'opus'};
+
 /// How a file is shown.
 enum PreviewMode {
   image,
+  svg,
+  video,
+  audio,
+  html,
+  zip,
+  apk,
   pdf,
 
   /// Converted to PDF by the Host.
@@ -90,6 +106,12 @@ enum PreviewMode {
 /// Unknown types try text: a binary file then says it can't be previewed.
 PreviewMode previewModeOf(String path, {bool officeToPdf = false}) {
   final ext = _extensionOf(path);
+  if (_videoExtensions.contains(ext)) return PreviewMode.video;
+  if (_audioExtensions.contains(ext)) return PreviewMode.audio;
+  if (ext == 'html' || ext == 'htm' || ext == 'xhtml') return PreviewMode.html;
+  if (ext == 'svg') return PreviewMode.svg;
+  if (ext == 'zip') return PreviewMode.zip;
+  if (ext == 'apk') return PreviewMode.apk;
   if (ext == 'xlsx' || ext == 'xlsm') return PreviewMode.workbook;
   if (ext == 'csv' || ext == 'tsv') return PreviewMode.table;
   if (isOfficePath(path)) {
@@ -451,9 +473,27 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     // Only Office files depend on the connection (can the Host convert?).
     final office = isOfficePath(_artifact.path);
     final convert = office && ref.watch(artifactFilesProvider).canConvertOffice;
-    var mode = previewModeOf(_artifact.path, officeToPdf: convert);
-    if (mode == PreviewMode.table && _asText) mode = PreviewMode.text;
+    final rawMode = previewModeOf(_artifact.path, officeToPdf: convert);
+    var mode = rawMode;
+    if ((mode == PreviewMode.table || mode == PreviewMode.html || mode == PreviewMode.svg) && _asText) {
+      mode = PreviewMode.text;
+    }
     if (mode == PreviewMode.workbook && _asPdf) mode = PreviewMode.office;
+
+    final sourceToggleAction = (rawMode == PreviewMode.html || rawMode == PreviewMode.svg)
+        ? GlassIconButton(
+            icon: _asText
+                ? (rawMode == PreviewMode.svg ? Icons.image_rounded : Icons.public_rounded)
+                : Icons.code_rounded,
+            tooltip: _asText
+                ? (AppLocale.isEnglish
+                      ? (rawMode == PreviewMode.svg ? 'Vector preview' : 'Web preview')
+                      : (rawMode == PreviewMode.svg ? '矢量图预览' : '网页预览'))
+                : (AppLocale.isEnglish ? 'View source' : '查看源码'),
+            onPressed: () => setState(() => _asText = !_asText),
+          )
+        : null;
+    final pageActions = [?sourceToggleAction, ..._actions];
 
     if (mode == PreviewMode.image && (!_gone || _images.length > 1)) {
       final artifact = _artifact;
@@ -506,7 +546,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
         revision: _revision,
         gone: _gone,
         where: _where(),
-        actions: _actions,
+        actions: pageActions,
         onOpen: _openElsewhere,
       );
     }
@@ -515,6 +555,48 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
       body = PreviewNotice(icon: AppIcons.delete, title: l10n.viewArtifactMissing);
     } else {
       body = switch (mode) {
+        PreviewMode.svg => _SvgPreview(
+          key: ValueKey('svg-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onViewSource: () => setState(() => _asText = true),
+        ),
+        PreviewMode.audio => _AudioPreview(
+          key: ValueKey('audio-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onShare: _busy ? null : () => _act(ArtifactAction.share),
+        ),
+        PreviewMode.zip => _ZipPreview(
+          key: ValueKey('zip-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onShare: _busy ? null : () => _act(ArtifactAction.share),
+        ),
+        PreviewMode.html => _HtmlPreview(
+          key: ValueKey('html-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onOpen: _openElsewhere,
+          onViewSource: () => setState(() => _asText = true),
+        ),
+        PreviewMode.apk => _ApkPreview(
+          key: ValueKey('apk-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          onOpenElsewhere: _openElsewhere,
+        ),
+        PreviewMode.video => _VideoPreview(
+          key: ValueKey('video-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onOpen: _openElsewhere,
+        ),
         PreviewMode.pdf || PreviewMode.office => _PdfPreview(
           key: ValueKey(mode),
           sessionId: widget.sessionId,
@@ -554,7 +636,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
       title: _artifact.name,
       metaIsPath: _artifact.description == null,
       meta: [_artifact.description ?? _where(), if (_artifact.bytes != null) formatBytes(_artifact.bytes!)].join(' · '),
-      actions: _actions,
+      actions: pageActions,
       child: body,
     );
   }
@@ -1864,6 +1946,1154 @@ class _PdfPageState extends State<_PdfPage> {
           );
         },
       ),
+    );
+  }
+}
+
+class _VideoPreview extends ConsumerStatefulWidget {
+  const _VideoPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    this.onOpen,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final VoidCallback? onOpen;
+
+  @override
+  ConsumerState<_VideoPreview> createState() => _VideoPreviewState();
+}
+
+class _VideoPreviewState extends ConsumerState<_VideoPreview> {
+  File? _file;
+  Object? _error;
+  double? _progress;
+  int _token = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_VideoPreview old) {
+    super.didUpdateWidget(old);
+    if (old.revision != widget.revision || old.artifact.path != widget.artifact.path) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    final token = ++_token;
+    setState(() {
+      _error = null;
+      _progress = null;
+    });
+    final files = ref.read(artifactFilesProvider);
+    try {
+      final target = await _absolute(ref, widget.sessionId, widget.artifact);
+      final file = await files.materialize(
+        widget.sessionId,
+        target,
+        maxBytes: _remoteVideoBytes,
+        onProgress: (p) {
+          if (!mounted || token != _token) return;
+          setState(() => _progress = p);
+        },
+      );
+      if (!mounted || token != _token) return;
+      setState(() {
+        _file = file;
+        _error = null;
+        _progress = 1.0;
+      });
+    } catch (error) {
+      if (!mounted || token != _token) return;
+      setState(() => _error = error);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    if (_file case final file?) {
+      return _VideoPlayerSurface(key: ValueKey(file.path), file: file, onOpen: widget.onOpen);
+    }
+    if (_error case final error?) {
+      final problem = _problemOf(error);
+      return PreviewNotice(
+        glyph: FileGlyph(name: widget.artifact.name, size: 56),
+        title: problem.title,
+        message: problem.message,
+        actionLabel: problem.fix == _Fix.open
+            ? l10n.commonOpenWith
+            : problem.fix == _Fix.retry
+                ? l10n.commonRetry
+                : null,
+        onAction: problem.fix == _Fix.open
+            ? widget.onOpen
+            : problem.fix == _Fix.retry
+                ? _load
+                : null,
+      );
+    }
+    final pct = _progress != null ? '${(_progress! * 100).clamp(0, 100).round()}%' : null;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox.square(
+              dimension: 36,
+              child: CircularProgressIndicator(value: _progress, strokeWidth: 3),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              pct != null ? '正在加载视频 ($pct)…' : '正在加载视频…',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _VideoPlayerSurface extends StatefulWidget {
+  const _VideoPlayerSurface({super.key, required this.file, this.onOpen});
+
+  final File file;
+  final VoidCallback? onOpen;
+
+  @override
+  State<_VideoPlayerSurface> createState() => _VideoPlayerSurfaceState();
+}
+
+class _VideoPlayerSurfaceState extends State<_VideoPlayerSurface> {
+  static const _speeds = [1.0, 1.5, 2.0, 0.5];
+
+  late final VideoPlayerController _controller;
+  bool _ready = false;
+  Object? _initError;
+  bool _muted = false;
+  int _speedIdx = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = VideoPlayerController.file(widget.file);
+    _controller.addListener(_onTick);
+    unawaited(_init());
+  }
+
+  Future<void> _init() async {
+    try {
+      await _controller.initialize();
+      await _controller.setLooping(false);
+      await _controller.play();
+      if (!mounted) return;
+      setState(() => _ready = true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _initError = e);
+    }
+  }
+
+  void _onTick() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onTick);
+    unawaited(_controller.dispose());
+    super.dispose();
+  }
+
+  String _fmtDuration(Duration d) {
+    final totalSec = d.inSeconds;
+    final h = totalSec ~/ 3600;
+    final m = (totalSec % 3600) ~/ 60;
+    final s = totalSec % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
+  }
+
+  Future<void> _togglePlay() async {
+    final value = _controller.value;
+    if (value.isPlaying) {
+      await _controller.pause();
+    } else {
+      if (value.duration > Duration.zero && value.position >= value.duration) {
+        await _controller.seekTo(Duration.zero);
+      }
+      await _controller.play();
+    }
+  }
+
+  Future<void> _toggleMute() async {
+    _muted = !_muted;
+    await _controller.setVolume(_muted ? 0.0 : 1.0);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _cycleSpeed() async {
+    _speedIdx = (_speedIdx + 1) % _speeds.length;
+    await _controller.setPlaybackSpeed(_speeds[_speedIdx]);
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    if (_initError != null) {
+      return PreviewNotice(
+        icon: Icons.videocam_off_outlined,
+        title: '视频解码失败',
+        message: '$_initError',
+        actionLabel: l10n.commonOpenWith,
+        onAction: widget.onOpen,
+      );
+    }
+    if (!_ready) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2.5));
+    }
+    final value = _controller.value;
+    final durationMs = value.duration.inMilliseconds.clamp(1, 1 << 30);
+    final posMs = value.position.inMilliseconds.clamp(0, durationMs);
+    final aspect = value.aspectRatio > 0 ? value.aspectRatio : 16 / 9;
+
+    return ColoredBox(
+      color: Colors.black,
+      child: Column(
+        children: [
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _togglePlay,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  Center(
+                    child: AspectRatio(
+                      aspectRatio: aspect,
+                      child: VideoPlayer(_controller),
+                    ),
+                  ),
+                  if (!value.isPlaying)
+                    Container(
+                      width: 64,
+                      height: 64,
+                      decoration: const BoxDecoration(
+                        color: Colors.black54,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 42),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          SafeArea(
+            top: false,
+            child: Container(
+              color: const Color(0xCC121418),
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 3,
+                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                      activeTrackColor: Colors.white,
+                      inactiveTrackColor: Colors.white24,
+                      thumbColor: Colors.white,
+                    ),
+                    child: Slider(
+                      value: posMs.toDouble(),
+                      min: 0,
+                      max: durationMs.toDouble(),
+                      onChanged: (v) {
+                        unawaited(_controller.seekTo(Duration(milliseconds: v.round())));
+                      },
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      IconButton(
+                        onPressed: _togglePlay,
+                        icon: Icon(
+                          value.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                          color: Colors.white,
+                        ),
+                      ),
+                      Text(
+                        '${_fmtDuration(value.position)} / ${_fmtDuration(value.duration)}',
+                        style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: _cycleSpeed,
+                        child: Text(
+                          '${_speeds[_speedIdx]}x',
+                          style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: _toggleMute,
+                        icon: Icon(
+                          _muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Interactive in-app HTML preview using [WebViewController].
+/// Materializes the file via the existing encrypted file channel and loads it
+/// directly as a rendered web page (with a quick fallback to source view).
+class _HtmlPreview extends ConsumerStatefulWidget {
+  const _HtmlPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    required this.onOpen,
+    required this.onViewSource,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final VoidCallback? onOpen;
+  final VoidCallback onViewSource;
+
+  @override
+  ConsumerState<_HtmlPreview> createState() => _HtmlPreviewState();
+}
+
+class _HtmlPreviewState extends ConsumerState<_HtmlPreview> {
+  static const _maxHtmlBytes = 32 * 1024 * 1024; // 32 MiB
+
+  WebViewController? _controller;
+  Object? _error;
+  bool _loading = true;
+  double? _downloadFraction;
+  int _loadEpoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_HtmlPreview old) {
+    super.didUpdateWidget(old);
+    if (old.artifact.path != widget.artifact.path || old.revision != widget.revision) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    final epoch = ++_loadEpoch;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+        _downloadFraction = null;
+      });
+    }
+    try {
+      final path = await _absolute(ref, widget.sessionId, widget.artifact);
+      final file = await ref.read(artifactFilesProvider).materialize(
+        widget.sessionId,
+        path,
+        maxBytes: _maxHtmlBytes,
+        onProgress: (fraction) {
+          if (!mounted || epoch != _loadEpoch) return;
+          setState(() => _downloadFraction = fraction?.clamp(0.0, 1.0));
+        },
+      );
+      if (!mounted || epoch != _loadEpoch) return;
+
+      final controller = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setBackgroundColor(Colors.white);
+      await controller.loadFile(file.path);
+      if (!mounted || epoch != _loadEpoch) return;
+      setState(() {
+        _controller = controller;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || epoch != _loadEpoch) return;
+      setState(() {
+        _error = e;
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isEn = AppLocale.isEnglish;
+    if (_loading) {
+      final pct = _downloadFraction == null ? '' : ' ${(_downloadFraction! * 100).round()}%';
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(value: _downloadFraction),
+            const SizedBox(height: 12),
+            Text(
+              isEn ? 'Loading HTML preview$pct...' : '正在加载网页预览$pct…',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      );
+    }
+    if (_error != null || _controller == null) {
+      return PreviewNotice(
+        icon: Icons.public_off_rounded,
+        title: isEn ? 'HTML preview failed' : '网页渲染失败',
+        message: '$_error',
+        actionLabel: isEn ? 'View source' : '查看源码',
+        onAction: widget.onViewSource,
+      );
+    }
+    return WebViewWidget(controller: _controller!);
+  }
+}
+
+/// In-app downloader & native Android installer trigger for `.apk` artifacts
+/// so users can pull and install freshly built APKs directly from chat.
+class _ApkPreview extends ConsumerStatefulWidget {
+  const _ApkPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.onOpenElsewhere,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final VoidCallback? onOpenElsewhere;
+
+  @override
+  ConsumerState<_ApkPreview> createState() => _ApkPreviewState();
+}
+
+class _ApkPreviewState extends ConsumerState<_ApkPreview> {
+  static const _maxApkBytes = 512 * 1024 * 1024; // 512 MiB
+  static const _installer = ChannelUpdateInstaller();
+
+  File? _downloaded;
+  bool _downloading = false;
+  bool _installing = false;
+  double? _progress;
+  String? _status;
+  String? _error;
+
+  Future<void> _downloadAndInstall() async {
+    if (_downloading || _installing) return;
+    final isEn = AppLocale.isEnglish;
+    setState(() {
+      _error = null;
+      _status = null;
+    });
+
+    File? apkFile = _downloaded;
+    if (apkFile == null || !apkFile.existsSync()) {
+      setState(() {
+        _downloading = true;
+        _progress = null;
+      });
+      try {
+        final path = await _absolute(ref, widget.sessionId, widget.artifact);
+        apkFile = await ref.read(artifactFilesProvider).materialize(
+          widget.sessionId,
+          path,
+          maxBytes: _maxApkBytes,
+          onProgress: (fraction) {
+            if (!mounted) return;
+            setState(() => _progress = fraction?.clamp(0.0, 1.0));
+          },
+        );
+        if (!mounted) return;
+        setState(() {
+          _downloaded = apkFile;
+          _downloading = false;
+          _progress = 1.0;
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _downloading = false;
+          _error = isEn ? 'Download failed: $e' : '下载失败：$e';
+        });
+        return;
+      }
+    }
+
+    if (!Platform.isAndroid) {
+      widget.onOpenElsewhere?.call();
+      return;
+    }
+
+    setState(() {
+      _installing = true;
+      _status = isEn ? 'Launching Android installer...' : '正在唤起安卓安装器…';
+    });
+    try {
+      final allowed = await _installer.canRequestInstalls();
+      if (!allowed) {
+        await _installer.openInstallPermission();
+        if (!mounted) return;
+        setState(() {
+          _installing = false;
+          _status = isEn
+              ? 'Please enable "Install unknown apps", then tap Install again.'
+              : '请先在系统页允许「安装未知应用」，返回后再点一次安装即可。';
+        });
+        return;
+      }
+
+      var launched = await _installer.openWithSystemInstaller(apkFile.path);
+      if (!launched) {
+        final res = await _installer.install(apkFile.path);
+        launched = res.status == InstallStatus.success || res.status == InstallStatus.aborted;
+        if (!launched && mounted) {
+          setState(() {
+            _installing = false;
+            _error = res.message ?? (isEn ? 'Install failed' : '拉起安装器失败，可点右上角用其他应用打开');
+          });
+          return;
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _installing = false;
+        _status = isEn ? 'Installer opened.' : '已唤起系统安装器，按提示确认安装即可。';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _installing = false;
+        _error = isEn ? 'Install error: $e' : '唤起安装器失败：$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isEn = AppLocale.isEnglish;
+    final pct = _progress == null ? '' : ' ${(_progress! * 100).round()}%';
+    final hasLocal = _downloaded != null && _downloaded!.existsSync();
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 68,
+                height: 68,
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Icon(Icons.android_rounded, size: 38, color: scheme.primary),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                widget.artifact.name,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+              if (widget.artifact.bytes != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  formatBytes(widget.artifact.bytes!),
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ],
+              const SizedBox(height: 20),
+              if (_downloading) ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(value: _progress, minHeight: 8),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  isEn ? 'Downloading APK$pct...' : '正在从电脑拉取安装包$pct…',
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ] else ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _installing ? null : _downloadAndInstall,
+                    icon: Icon(hasLocal ? Icons.install_mobile_rounded : Icons.download_rounded),
+                    label: Text(
+                      _installing
+                          ? (isEn ? 'Opening installer...' : '正在打开安装器…')
+                          : hasLocal
+                          ? (isEn ? 'Install APK' : '立即安装 APK')
+                          : (isEn ? 'Download & Install APK' : '下载并安装 APK'),
+                    ),
+                  ),
+                ),
+              ],
+              if (_status != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _status!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.primary),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Interactive zoomable SVG vector preview with light/dark canvas toggle.
+class _SvgPreview extends ConsumerStatefulWidget {
+  const _SvgPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    required this.onViewSource,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final VoidCallback onViewSource;
+
+  @override
+  ConsumerState<_SvgPreview> createState() => _SvgPreviewState();
+}
+
+class _SvgPreviewState extends ConsumerState<_SvgPreview> {
+  static const _maxSvgBytes = 16 * 1024 * 1024;
+  File? _file;
+  Object? _error;
+  bool _loading = true;
+  bool _darkBackdrop = false;
+  int _epoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_SvgPreview old) {
+    super.didUpdateWidget(old);
+    if (old.artifact.path != widget.artifact.path || old.revision != widget.revision) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    final epoch = ++_epoch;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final path = await _absolute(ref, widget.sessionId, widget.artifact);
+      final file = await ref.read(artifactFilesProvider).materialize(
+        widget.sessionId,
+        path,
+        maxBytes: _maxSvgBytes,
+      );
+      if (!mounted || epoch != _epoch) return;
+      setState(() {
+        _file = file;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || epoch != _epoch) return;
+      setState(() {
+        _error = e;
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isEn = AppLocale.isEnglish;
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_error != null || _file == null) {
+      return PreviewNotice(
+        icon: Icons.broken_image_rounded,
+        title: isEn ? 'SVG preview failed' : 'SVG 渲染失败',
+        message: '$_error',
+        actionLabel: isEn ? 'View source' : '查看源码',
+        onAction: widget.onViewSource,
+      );
+    }
+    return Stack(
+      children: [
+        ColoredBox(
+          color: _darkBackdrop ? const Color(0xFF1A1A1F) : const Color(0xFFF6F6F8),
+          child: InteractiveViewer(
+            minScale: 0.4,
+            maxScale: 8.0,
+            boundaryMargin: const EdgeInsets.all(80),
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: SvgPicture.file(_file!, fit: BoxFit.contain),
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          right: 14,
+          bottom: 14,
+          child: FilledButton.tonalIcon(
+            onPressed: () => setState(() => _darkBackdrop = !_darkBackdrop),
+            icon: Icon(_darkBackdrop ? Icons.light_mode_rounded : Icons.dark_mode_rounded, size: 16),
+            label: Text(_darkBackdrop ? (isEn ? 'Light bg' : '浅色底') : (isEn ? 'Dark bg' : '深色底')),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Native in-app audio player for `.mp3`/`.wav`/`.m4a`/`.flac` reusing video_player.
+class _AudioPreview extends ConsumerStatefulWidget {
+  const _AudioPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    required this.onShare,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final VoidCallback? onShare;
+
+  @override
+  ConsumerState<_AudioPreview> createState() => _AudioPreviewState();
+}
+
+class _AudioPreviewState extends ConsumerState<_AudioPreview> {
+  static const _maxAudioBytes = 128 * 1024 * 1024;
+  static const _speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
+
+  VideoPlayerController? _controller;
+  bool _loading = true;
+  double? _downloadFraction;
+  Object? _error;
+  int _speedIdx = 1;
+  bool _muted = false;
+  int _epoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_AudioPreview old) {
+    super.didUpdateWidget(old);
+    if (old.artifact.path != widget.artifact.path || old.revision != widget.revision) {
+      unawaited(_load());
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller?.removeListener(_onTick);
+    unawaited(_controller?.dispose());
+    super.dispose();
+  }
+
+  void _onTick() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _load() async {
+    final epoch = ++_epoch;
+    _controller?.removeListener(_onTick);
+    unawaited(_controller?.dispose());
+    _controller = null;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+        _downloadFraction = null;
+      });
+    }
+    try {
+      final path = await _absolute(ref, widget.sessionId, widget.artifact);
+      final file = await ref.read(artifactFilesProvider).materialize(
+        widget.sessionId,
+        path,
+        maxBytes: _maxAudioBytes,
+        onProgress: (fraction) {
+          if (!mounted || epoch != _epoch) return;
+          setState(() => _downloadFraction = fraction?.clamp(0.0, 1.0));
+        },
+      );
+      if (!mounted || epoch != _epoch) return;
+      final ctrl = VideoPlayerController.file(file);
+      await ctrl.initialize();
+      if (!mounted || epoch != _epoch) {
+        await ctrl.dispose();
+        return;
+      }
+      ctrl.addListener(_onTick);
+      await ctrl.play();
+      setState(() {
+        _controller = ctrl;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || epoch != _epoch) return;
+      setState(() {
+        _error = e;
+        _loading = false;
+      });
+    }
+  }
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return d.inHours > 0 ? '${d.inHours}:$m:$s' : '$m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isEn = AppLocale.isEnglish;
+    if (_loading) {
+      final pct = _downloadFraction == null ? '' : ' ${(_downloadFraction! * 100).round()}%';
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(value: _downloadFraction),
+            const SizedBox(height: 12),
+            Text(isEn ? 'Loading audio$pct...' : '正在加载音频$pct…', style: theme.textTheme.bodySmall),
+          ],
+        ),
+      );
+    }
+    if (_error != null || _controller == null) {
+      return PreviewNotice(
+        icon: Icons.music_off_rounded,
+        title: isEn ? 'Audio playback failed' : '音频播放失败',
+        message: '$_error',
+        actionLabel: isEn ? 'Retry' : '重试',
+        onAction: _load,
+      );
+    }
+
+    final val = _controller!.value;
+    final totalMs = val.duration.inMilliseconds.clamp(1, 1 << 30);
+    final posMs = val.position.inMilliseconds.clamp(0, totalMs);
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 84,
+                height: 84,
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer.withValues(alpha: 0.7),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(Icons.graphic_eq_rounded, size: 42, color: scheme.primary),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                widget.artifact.name,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 20),
+              Slider(
+                value: posMs.toDouble(),
+                max: totalMs.toDouble(),
+                onChanged: (v) => unawaited(_controller!.seekTo(Duration(milliseconds: v.round()))),
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(_fmt(val.position), style: theme.textTheme.bodySmall),
+                  Text(_fmt(val.duration), style: theme.textTheme.bodySmall),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  TextButton(
+                    onPressed: () {
+                      setState(() => _speedIdx = (_speedIdx + 1) % _speeds.length);
+                      unawaited(_controller!.setPlaybackSpeed(_speeds[_speedIdx]));
+                    },
+                    child: Text('${_speeds[_speedIdx]}x', style: const TextStyle(fontWeight: FontWeight.w700)),
+                  ),
+                  const SizedBox(width: 12),
+                  FilledButton(
+                    onPressed: () {
+                      if (val.isPlaying) {
+                        unawaited(_controller!.pause());
+                      } else {
+                        unawaited(_controller!.play());
+                      }
+                    },
+                    style: FilledButton.styleFrom(shape: const CircleBorder(), padding: const EdgeInsets.all(16)),
+                    child: Icon(val.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 28),
+                  ),
+                  const SizedBox(width: 12),
+                  IconButton(
+                    onPressed: () {
+                      setState(() => _muted = !_muted);
+                      unawaited(_controller!.setVolume(_muted ? 0.0 : 1.0));
+                    },
+                    icon: Icon(_muted ? Icons.volume_off_rounded : Icons.volume_up_rounded),
+                  ),
+                ],
+              ),
+              if (widget.onShare != null) ...[
+                const SizedBox(height: 20),
+                OutlinedButton.icon(
+                  onPressed: widget.onShare,
+                  icon: const Icon(Icons.ios_share_rounded, size: 18),
+                  label: Text(isEn ? 'Share / Save audio' : '转发微信 / 保存到手机'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Inspects `.zip` archive entries without extracting to disk.
+class _ZipPreview extends ConsumerStatefulWidget {
+  const _ZipPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    required this.onShare,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final VoidCallback? onShare;
+
+  @override
+  ConsumerState<_ZipPreview> createState() => _ZipPreviewState();
+}
+
+class _ZipPreviewState extends ConsumerState<_ZipPreview> {
+  static const _maxZipBytes = 128 * 1024 * 1024;
+  List<({String name, int size, bool isDir})>? _entries;
+  bool _loading = true;
+  double? _progress;
+  Object? _error;
+  String _query = '';
+  int _epoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_ZipPreview old) {
+    super.didUpdateWidget(old);
+    if (old.artifact.path != widget.artifact.path || old.revision != widget.revision) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    final epoch = ++_epoch;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+        _progress = null;
+      });
+    }
+    try {
+      final path = await _absolute(ref, widget.sessionId, widget.artifact);
+      final file = await ref.read(artifactFilesProvider).materialize(
+        widget.sessionId,
+        path,
+        maxBytes: _maxZipBytes,
+        onProgress: (fraction) {
+          if (!mounted || epoch != _epoch) return;
+          setState(() => _progress = fraction?.clamp(0.0, 1.0));
+        },
+      );
+      final bytes = await file.readAsBytes();
+      final archive = ZipDecoder().decodeBytes(bytes);
+      final list = <({String name, int size, bool isDir})>[
+        for (final entry in archive)
+          (name: entry.name, size: entry.size, isDir: !entry.isFile),
+      ]..sort((a, b) => a.name.compareTo(b.name));
+      if (!mounted || epoch != _epoch) return;
+      setState(() {
+        _entries = list;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || epoch != _epoch) return;
+      setState(() {
+        _error = e;
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isEn = AppLocale.isEnglish;
+    if (_loading) {
+      final pct = _progress == null ? '' : ' ${(_progress! * 100).round()}%';
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(value: _progress),
+            const SizedBox(height: 12),
+            Text(isEn ? 'Reading ZIP archive$pct...' : '正在解析压缩包目录$pct…', style: theme.textTheme.bodySmall),
+          ],
+        ),
+      );
+    }
+    if (_error != null || _entries == null) {
+      return PreviewNotice(
+        icon: Icons.folder_zip_rounded,
+        title: isEn ? 'Could not read ZIP' : '无法读取压缩包',
+        message: '$_error',
+        actionLabel: isEn ? 'Retry' : '重试',
+        onAction: _load,
+      );
+    }
+    final q = _query.trim().toLowerCase();
+    final items = q.isEmpty
+        ? _entries!
+        : [for (final e in _entries!) if (e.name.toLowerCase().contains(q)) e];
+    final fileCount = _entries!.where((e) => !e.isDir).length;
+    final totalSize = _entries!.fold<int>(0, (sum, e) => sum + (e.isDir ? 0 : e.size));
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  onChanged: (v) => setState(() => _query = v),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                    hintText: isEn ? 'Filter $fileCount files (${formatBytes(totalSize)})' : '筛选 $fileCount 个文件（共 ${formatBytes(totalSize)}）',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                ),
+              ),
+              if (widget.onShare != null) ...[
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  onPressed: widget.onShare,
+                  tooltip: isEn ? 'Share ZIP' : '转发 / 保存压缩包',
+                  icon: const Icon(Icons.ios_share_rounded, size: 18),
+                ),
+              ],
+            ],
+          ),
+        ),
+        Expanded(
+          child: ListView.separated(
+            itemCount: items.length,
+            separatorBuilder: (_, _) => const Divider(height: 1, indent: 52),
+            itemBuilder: (context, index) {
+              final e = items[index];
+              return ListTile(
+                dense: true,
+                leading: Icon(
+                  e.isDir ? Icons.folder_rounded : Icons.insert_drive_file_outlined,
+                  size: 20,
+                  color: e.isDir ? scheme.primary : scheme.onSurfaceVariant,
+                ),
+                title: Text(e.name, style: theme.textTheme.bodySmall?.copyWith(fontWeight: e.isDir ? FontWeight.w600 : FontWeight.w400)),
+                trailing: e.isDir ? null : Text(formatBytes(e.size), style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant)),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }

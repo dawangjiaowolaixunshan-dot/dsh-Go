@@ -203,7 +203,9 @@ void main() {
     expect(previewModeOf('main.dart'), PreviewMode.text);
     expect(previewModeOf('Makefile'), PreviewMode.text);
     expect(previewModeOf('a.zip'), PreviewMode.unsupported);
-    expect(previewModeOf('a.mp4'), PreviewMode.unsupported);
+    expect(previewModeOf('a.mp4'), PreviewMode.video);
+    expect(previewModeOf('clip.MOV'), PreviewMode.video);
+    expect(previewModeOf('demo.webm'), PreviewMode.video);
     expect(isTextLikePath('lib/main.dart'), isTrue);
     expect(isTextLikePath('LICENSE'), isTrue);
     expect(isTextLikePath('blob.bin'), isFalse);
