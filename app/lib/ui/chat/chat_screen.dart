@@ -1527,9 +1527,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     }
   }
 
+  void _compactSession(String sessionId) {
+    final chat = ref.read(chatProvider(sessionId));
+    if (chat.running) return;
+    unawaited(ref.read(chatProvider(sessionId).notifier).runCommand('/compact'));
+  }
+
   void _openUsage(String sessionId, ModelSelection? model) {
-    final turns = ref.read(chatProvider(sessionId)).turns;
-    showUsageSheet(context, sessionId: sessionId, model: model, speed: speedFigure(tracesTokensPerSecond(turns)));
+    final chat = ref.read(chatProvider(sessionId));
+    final turns = chat.turns;
+    showUsageSheet(
+      context,
+      sessionId: sessionId,
+      model: model,
+      speed: speedFigure(tracesTokensPerSecond(turns)),
+      onCompact: chat.running ? null : () => _compactSession(sessionId),
+    );
   }
 
   /// The header's 语音通话 key: a call with the conversation on screen.
@@ -2437,6 +2450,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                               ContextRing(
                                                 fraction: contextFraction,
                                                 onTap: () => _openUsage(sessionId, chat?.model),
+                                                onCompact: (chat?.running ?? false)
+                                                    ? null
+                                                    : () => _compactSession(sessionId),
                                               ),
                                           ],
                                         );

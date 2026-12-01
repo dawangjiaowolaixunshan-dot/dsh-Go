@@ -66,54 +66,85 @@ Color contextTone(BuildContext context, double fraction) {
 }
 
 /// 输入条里的上下文占用:小环 + 百分比(只画环在静止帧里像加载圈),
-/// 点开用量弹层。60% 起环和字一起变色。
+/// 点开用量弹层。60% 起环和字一起变色；>=75% 时提供一键压缩小胶囊。
 class ContextRing extends StatelessWidget {
-  const ContextRing({super.key, required this.fraction, this.onTap});
+  const ContextRing({super.key, required this.fraction, this.onTap, this.onCompact});
 
   final double fraction;
   final VoidCallback? onTap;
+  final VoidCallback? onCompact;
 
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final colors = Theme.of(context).colorScheme;
     final tone = contextTone(context, fraction);
-    return Semantics(
-      button: onTap != null,
-      label: l10n.activityUsageContextSemantics(formatPercent(fraction)),
-      excludeSemantics: true,
-      onTap: onTap,
-      child: InkResponse(
-        onTap: onTap,
-        radius: 26,
-        child: SizedBox(
-          height: 36,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                CustomPaint(
-                  size: const Size.square(15),
-                  painter: _RingPainter(
-                    fraction: fraction,
-                    track: colors.onSurface.withValues(alpha: 0.12),
-                    fill: tone,
-                  ),
+    final showCompactHint = fraction >= 0.75 && onCompact != null;
+    final isEn = AppLocale.isEnglish;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Semantics(
+          button: onTap != null,
+          label: l10n.activityUsageContextSemantics(formatPercent(fraction)),
+          excludeSemantics: true,
+          onTap: onTap,
+          child: InkResponse(
+            onTap: onTap,
+            radius: 26,
+            child: SizedBox(
+              height: 36,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CustomPaint(
+                      size: const Size.square(15),
+                      painter: _RingPainter(
+                        fraction: fraction,
+                        track: colors.onSurface.withValues(alpha: 0.12),
+                        fill: tone,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      formatPercent(fraction),
+                      style: AppType.monoLabel(
+                        color: fraction >= 0.6 ? tone : DshColors.of(context).textTertiary,
+                        weight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 5),
-                Text(
-                  formatPercent(fraction),
-                  style: AppType.monoLabel(
-                    color: fraction >= 0.6 ? tone : DshColors.of(context).textTertiary,
-                    weight: FontWeight.w500,
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         ),
-      ),
+        if (showCompactHint)
+          Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: Material(
+              color: tone.withValues(alpha: 0.16),
+              shape: StadiumBorder(side: BorderSide(color: tone.withValues(alpha: 0.5))),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: onCompact,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  child: Text(
+                    isEn ? 'Compact' : '压缩',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: tone,
+                      fontWeight: FontWeight.w700,
+                      height: 1.1,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -144,11 +175,17 @@ class _RingPainter extends CustomPainter {
 }
 
 /// 用量弹层:上下文窗口、本对话的 token、DeepSeek 余额。
-Future<void> showUsageSheet(BuildContext context, {required String sessionId, ModelSelection? model, String? speed}) {
+Future<void> showUsageSheet(
+  BuildContext context, {
+  required String sessionId,
+  ModelSelection? model,
+  String? speed,
+  VoidCallback? onCompact,
+}) {
   return showAppSheet<void>(
     context,
     isScrollControlled: true,
-    builder: (context) => UsageSheet(sessionId: sessionId, model: model, speed: speed),
+    builder: (context) => UsageSheet(sessionId: sessionId, model: model, speed: speed, onCompact: onCompact),
   );
 }
 
@@ -164,7 +201,7 @@ Future<void> showUsageSheet(BuildContext context, {required String sessionId, Mo
 ///     本对话 …          DeepSeek 余额 …
 /// ```
 class UsageSheet extends ConsumerWidget {
-  const UsageSheet({super.key, required this.sessionId, this.model, this.speed});
+  const UsageSheet({super.key, required this.sessionId, this.model, this.speed, this.onCompact});
 
   final String sessionId;
   final ModelSelection? model;
@@ -172,11 +209,15 @@ class UsageSheet extends ConsumerWidget {
   /// This conversation's decoding speed, its figure only (`117`).
   final String? speed;
 
+  /// Optional one-tap `/compact` action.
+  final VoidCallback? onCompact;
+
   static const _margin = EdgeInsets.symmetric(horizontal: SheetTitleBar.inset);
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
+    final isEn = AppLocale.isEnglish;
     final usage = ref.watch(sessionUsageProvider(sessionId));
     final pricing = model == null ? null : knownPricing['${model!.provider}/${model!.model}'];
     final subscription = Subscription.fromWire(model?.provider);
@@ -190,6 +231,20 @@ class UsageSheet extends ConsumerWidget {
           children: [
             SheetTitleBar(l10n.activityUsage),
             SessionUsageSections(usage: usage, pricing: pricing, speed: speed, sheet: true, margin: _margin),
+            if (onCompact != null) ...[
+              const SizedBox(height: 12),
+              Padding(
+                padding: _margin,
+                child: FilledButton.tonalIcon(
+                  onPressed: () {
+                    Navigator.of(context).pop();
+                    onCompact!();
+                  },
+                  icon: const Icon(Icons.compress_rounded, size: 18),
+                  label: Text(isEn ? 'Compact Context (/compact)' : '一键压缩上下文 (/compact)'),
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
             if (subscription == null)
               BalanceCard(title: l10n.activityUsageBalance, margin: _margin)

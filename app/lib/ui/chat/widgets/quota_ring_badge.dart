@@ -46,9 +46,10 @@ final activeQuotaSnapshotProvider = Provider<QuotaSnapshot?>((ref) {
 
 Color quotaToneColor(int percent, BuildContext context) {
   final isDark = Theme.of(context).brightness == Brightness.dark;
-  if (percent > 50) return isDark ? const Color(0xFF34D399) : const Color(0xFF059669);
-  if (percent >= 20) return isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
-  return isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626);
+  // iPhone battery style: >50% green, 21%-50% yellow, <=20% red.
+  if (percent > 50) return isDark ? const Color(0xFF30D158) : const Color(0xFF34C759);
+  if (percent > 20) return isDark ? const Color(0xFFFFD60A) : const Color(0xFFF5A623);
+  return isDark ? const Color(0xFFFF453A) : const Color(0xFFFF3B30);
 }
 
 /// Compact dual-ring quota meter placed beside [ContextRing] in the composer.
@@ -116,37 +117,31 @@ class QuotaRingBadge extends ConsumerWidget {
 
   void _showDetailSheet(BuildContext context, QuotaSnapshot q) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
     final isEn = AppLocale.isEnglish;
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                isEn ? 'Remaining Quota' : '当前实时剩余额度',
-                style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+                isEn ? 'AGY Remaining Quota' : '当前 AGY 剩余额度',
+                style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
               ),
-              const SizedBox(height: 4),
-              Text(
-                q.sourceLabel,
-                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-              ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 18),
               if (q.fiveHour != null)
                 _QuotaBarRow(
-                  label: isEn ? '5-hour window (outer ring)' : '5 小时池余量（外圈）',
+                  label: isEn ? '5-hour window' : '5 小时池余量',
                   percent: q.fiveHour!,
                 ),
-              if (q.fiveHour != null && q.weekly != null) const SizedBox(height: 12),
+              if (q.fiveHour != null && q.weekly != null) const SizedBox(height: 14),
               if (q.weekly != null)
                 _QuotaBarRow(
-                  label: isEn ? 'Weekly pool (inner ring)' : '周总额度余量（内圈）',
+                  label: isEn ? 'Weekly pool' : '周总额度余量',
                   percent: q.weekly!,
                 ),
             ],
@@ -185,9 +180,9 @@ class _QuotaBarRow extends StatelessWidget {
           borderRadius: BorderRadius.circular(999),
           child: LinearProgressIndicator(
             value: percent / 100.0,
-            minHeight: 7,
+            minHeight: 9,
             color: color,
-            backgroundColor: theme.colorScheme.onSurface.withValues(alpha: 0.1),
+            backgroundColor: theme.colorScheme.onSurface.withValues(alpha: 0.12),
           ),
         ),
       ],

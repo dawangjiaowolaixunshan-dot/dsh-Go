@@ -23,6 +23,7 @@ import '../../state/artifacts.dart';
 import '../../state/image_snapshots.dart';
 import '../../state/sheet_files.dart';
 import '../../state/workspace_state.dart';
+import '../../update/installer.dart';
 import '../common/capsule_chip.dart';
 import '../files/file_glyph.dart';
 import '../files/table_view.dart';
@@ -76,6 +77,7 @@ enum PreviewMode {
   image,
   video,
   html,
+  apk,
   pdf,
 
   /// Converted to PDF by the Host.
@@ -99,6 +101,7 @@ PreviewMode previewModeOf(String path, {bool officeToPdf = false}) {
   final ext = _extensionOf(path);
   if (_videoExtensions.contains(ext)) return PreviewMode.video;
   if (ext == 'html' || ext == 'htm' || ext == 'xhtml') return PreviewMode.html;
+  if (ext == 'apk') return PreviewMode.apk;
   if (ext == 'xlsx' || ext == 'xlsm') return PreviewMode.workbook;
   if (ext == 'csv' || ext == 'tsv') return PreviewMode.table;
   if (isOfficePath(path)) {
@@ -543,6 +546,12 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
           revision: _revision,
           onOpen: _openElsewhere,
           onViewSource: () => setState(() => _asText = true),
+        ),
+        PreviewMode.apk => _ApkPreview(
+          key: ValueKey('apk-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          onOpenElsewhere: _openElsewhere,
         ),
         PreviewMode.video => _VideoPreview(
           key: ValueKey('video-$_revision'),
@@ -2335,5 +2344,213 @@ class _HtmlPreviewState extends ConsumerState<_HtmlPreview> {
       );
     }
     return WebViewWidget(controller: _controller!);
+  }
+}
+
+/// In-app downloader & native Android installer trigger for `.apk` artifacts
+/// so users can pull and install freshly built APKs directly from chat.
+class _ApkPreview extends ConsumerStatefulWidget {
+  const _ApkPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.onOpenElsewhere,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final VoidCallback? onOpenElsewhere;
+
+  @override
+  ConsumerState<_ApkPreview> createState() => _ApkPreviewState();
+}
+
+class _ApkPreviewState extends ConsumerState<_ApkPreview> {
+  static const _maxApkBytes = 512 * 1024 * 1024; // 512 MiB
+  static const _installer = ChannelUpdateInstaller();
+
+  File? _downloaded;
+  bool _downloading = false;
+  bool _installing = false;
+  double? _progress;
+  String? _status;
+  String? _error;
+
+  Future<void> _downloadAndInstall() async {
+    if (_downloading || _installing) return;
+    final isEn = AppLocale.isEnglish;
+    setState(() {
+      _error = null;
+      _status = null;
+    });
+
+    File? apkFile = _downloaded;
+    if (apkFile == null || !apkFile.existsSync()) {
+      setState(() {
+        _downloading = true;
+        _progress = null;
+      });
+      try {
+        final path = await _absolute(ref, widget.sessionId, widget.artifact);
+        apkFile = await ref.read(artifactFilesProvider).materialize(
+          widget.sessionId,
+          path,
+          maxBytes: _maxApkBytes,
+          onProgress: (fraction) {
+            if (!mounted) return;
+            setState(() => _progress = fraction?.clamp(0.0, 1.0));
+          },
+        );
+        if (!mounted) return;
+        setState(() {
+          _downloaded = apkFile;
+          _downloading = false;
+          _progress = 1.0;
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _downloading = false;
+          _error = isEn ? 'Download failed: $e' : '下载失败：$e';
+        });
+        return;
+      }
+    }
+
+    if (!Platform.isAndroid) {
+      widget.onOpenElsewhere?.call();
+      return;
+    }
+
+    setState(() {
+      _installing = true;
+      _status = isEn ? 'Launching Android installer...' : '正在唤起安卓安装器…';
+    });
+    try {
+      final allowed = await _installer.canRequestInstalls();
+      if (!allowed) {
+        await _installer.openInstallPermission();
+        if (!mounted) return;
+        setState(() {
+          _installing = false;
+          _status = isEn
+              ? 'Please enable "Install unknown apps", then tap Install again.'
+              : '请先在系统页允许「安装未知应用」，返回后再点一次安装即可。';
+        });
+        return;
+      }
+
+      var launched = await _installer.openWithSystemInstaller(apkFile.path);
+      if (!launched) {
+        final res = await _installer.install(apkFile.path);
+        launched = res.status == InstallStatus.success || res.status == InstallStatus.aborted;
+        if (!launched && mounted) {
+          setState(() {
+            _installing = false;
+            _error = res.message ?? (isEn ? 'Install failed' : '拉起安装器失败，可点右上角用其他应用打开');
+          });
+          return;
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _installing = false;
+        _status = isEn ? 'Installer opened.' : '已唤起系统安装器，按提示确认安装即可。';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _installing = false;
+        _error = isEn ? 'Install error: $e' : '唤起安装器失败：$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isEn = AppLocale.isEnglish;
+    final pct = _progress == null ? '' : ' ${(_progress! * 100).round()}%';
+    final hasLocal = _downloaded != null && _downloaded!.existsSync();
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 68,
+                height: 68,
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Icon(Icons.android_rounded, size: 38, color: scheme.primary),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                widget.artifact.name,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+              if (widget.artifact.bytes != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  formatBytes(widget.artifact.bytes!),
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ],
+              const SizedBox(height: 20),
+              if (_downloading) ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(value: _progress, minHeight: 8),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  isEn ? 'Downloading APK$pct...' : '正在从电脑拉取安装包$pct…',
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ] else ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _installing ? null : _downloadAndInstall,
+                    icon: Icon(hasLocal ? Icons.install_mobile_rounded : Icons.download_rounded),
+                    label: Text(
+                      _installing
+                          ? (isEn ? 'Opening installer...' : '正在打开安装器…')
+                          : hasLocal
+                          ? (isEn ? 'Install APK' : '立即安装 APK')
+                          : (isEn ? 'Download & Install APK' : '下载并安装 APK'),
+                    ),
+                  ),
+                ),
+              ],
+              if (_status != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _status!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.primary),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
