@@ -420,7 +420,37 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   }
 
   static const _resumeProbeTimeout = Duration(seconds: 4);
+  static const _reconnectWatchdogTimeout = Duration(seconds: 5);
   bool _probing = false;
+  Timer? _reconnectWatchdog;
+
+  void _cancelReconnectWatchdog() {
+    _reconnectWatchdog?.cancel();
+    _reconnectWatchdog = null;
+  }
+
+  void _forceRebuildClient(DshClient staleClient) {
+    if (_closed || !identical(_client, staleClient)) return;
+    _cancelReconnectWatchdog();
+    _client = null;
+    unawaited(staleClient.close().catchError((_) {}));
+    _backoff.reset();
+    _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
+    unawaited(open().then((_) {}, onError: (_) {}));
+  }
+
+  /// Guards an in-place `backend.reconnect(client)` call: if the old carrier
+  /// fails to return to `connected` within 5s, tear it down and open a clean
+  /// tunnel instead of letting a zombie signaling session stall indefinitely.
+  void _armReconnectWatchdog(DshClient client) {
+    _cancelReconnectWatchdog();
+    _reconnectWatchdog = Timer(_reconnectWatchdogTimeout, () {
+      _reconnectWatchdog = null;
+      if (_closed || !identical(_client, client)) return;
+      if (_status.phase == HostLinkPhase.connected) return;
+      _forceRebuildClient(client);
+    });
+  }
 
   Future<void> _probeAndRecover(DshClient client) async {
     if (_probing || _closed || !identical(_client, client)) return;
@@ -436,12 +466,10 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
       // instead of leaving a half-open zombie tunnel until the user kills the app.
       if (backend.reconnect(client)) {
         _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
+        _armReconnectWatchdog(client);
         return;
       }
-      _client = null;
-      unawaited(client.close().catchError((_) {}));
-      _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
-      unawaited(open().then((_) {}, onError: (_) {}));
+      _forceRebuildClient(client);
     } finally {
       _probing = false;
     }
@@ -463,7 +491,10 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
         return;
       }
       final client = _client;
-      if (client != null && backend.reconnect(client)) return;
+      if (client != null && backend.reconnect(client)) {
+        _armReconnectWatchdog(client);
+        return;
+      }
       unawaited(open().then((_) {}, onError: (_) {}));
     } else if (_status.phase == HostLinkPhase.failed && (_status.error?.retryable ?? false)) {
       retry();
@@ -483,6 +514,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     final client = _client;
     if (_status.phase == HostLinkPhase.failed && client != null && backend.reconnect(client)) {
       _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
+      _armReconnectWatchdog(client);
       return;
     }
     unawaited(open().then((_) {}, onError: (_) {}));
@@ -492,6 +524,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _cancelReconnectWatchdog();
     _delay.cancel();
     await _kickSub?.cancel();
     final client = _client;
