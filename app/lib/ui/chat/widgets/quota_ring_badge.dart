@@ -8,30 +8,48 @@ import '../../../state/models_state.dart';
 import '../../theme/theme.dart';
 
 /// Parsed quota snapshot from model catalog provider group labels
-/// (e.g. `★ 思考强度直选 (5h 93% · 周 70%)`).
+/// (e.g. `★ 思考强度直选 (5h 93%(2h15m) · 周 70%(3d))`).
 class QuotaSnapshot {
-  const QuotaSnapshot({this.fiveHour, this.weekly, required this.sourceLabel});
+  const QuotaSnapshot({
+    this.fiveHour,
+    this.fiveHourReset,
+    this.weekly,
+    this.weeklyReset,
+    required this.sourceLabel,
+  });
 
   final int? fiveHour;
+  final String? fiveHourReset;
   final int? weekly;
+  final String? weeklyReset;
   final String sourceLabel;
 
   bool get hasAny => fiveHour != null || weekly != null;
 
+  bool get isLow => (fiveHour != null && fiveHour! <= 20) || (weekly != null && weekly! <= 20);
+
   int get primaryPercent => fiveHour ?? weekly ?? 0;
 }
 
-final _fiveHourRe = RegExp(r'5h\s*(\d{1,3})\s*%', caseSensitive: false);
-final _weeklyRe = RegExp(r'(?:周|weekly|7d|w)\s*(\d{1,3})\s*%', caseSensitive: false);
+final _fiveHourRe = RegExp(r'5h\s*(\d{1,3})\s*%(?:\s*\(([^)]+)\))?', caseSensitive: false);
+final _weeklyRe = RegExp(r'(?:周|weekly|7d|w)\s*(\d{1,3})\s*%(?:\s*\(([^)]+)\))?', caseSensitive: false);
 
 QuotaSnapshot? parseQuotaFromLabel(String label) {
   final fiveM = _fiveHourRe.firstMatch(label);
   final weekM = _weeklyRe.firstMatch(label);
   if (fiveM == null && weekM == null) return null;
   final five = fiveM == null ? null : int.tryParse(fiveM.group(1)!)?.clamp(0, 100);
+  final fiveReset = fiveM?.group(2)?.trim();
   final week = weekM == null ? null : int.tryParse(weekM.group(1)!)?.clamp(0, 100);
+  final weekReset = weekM?.group(2)?.trim();
   if (five == null && week == null) return null;
-  return QuotaSnapshot(fiveHour: five, weekly: week, sourceLabel: label.trim());
+  return QuotaSnapshot(
+    fiveHour: five,
+    fiveHourReset: fiveReset != null && fiveReset.isNotEmpty ? fiveReset : null,
+    weekly: week,
+    weeklyReset: weekReset != null && weekReset.isNotEmpty ? weekReset : null,
+    sourceLabel: label.trim(),
+  );
 }
 
 final activeQuotaSnapshotProvider = Provider<QuotaSnapshot?>((ref) {
@@ -136,14 +154,25 @@ class QuotaRingBadge extends ConsumerWidget {
               if (q.fiveHour != null)
                 _QuotaBarRow(
                   label: isEn ? '5-hour window' : '5 小时池余量',
+                  resetText: q.fiveHourReset,
                   percent: q.fiveHour!,
                 ),
               if (q.fiveHour != null && q.weekly != null) const SizedBox(height: 14),
               if (q.weekly != null)
                 _QuotaBarRow(
                   label: isEn ? 'Weekly pool' : '周总额度余量',
+                  resetText: q.weeklyReset,
                   percent: q.weekly!,
                 ),
+              if (q.isLow) ...[
+                const SizedBox(height: 14),
+                Text(
+                  isEn
+                      ? 'Quota is running low. Consider switching models or waiting for reset.'
+                      : '余量偏低，建议切换备用模型或稍候回血。',
+                  style: theme.textTheme.bodySmall?.copyWith(color: quotaToneColor(10, context)),
+                ),
+              ],
             ],
           ),
         ),
@@ -153,22 +182,35 @@ class QuotaRingBadge extends ConsumerWidget {
 }
 
 class _QuotaBarRow extends StatelessWidget {
-  const _QuotaBarRow({required this.label, required this.percent});
+  const _QuotaBarRow({required this.label, required this.percent, this.resetText});
 
   final String label;
   final int percent;
+  final String? resetText;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isEn = AppLocale.isEnglish;
     final color = quotaToneColor(percent, context);
+    final subtitle = resetText == null
+        ? null
+        : (isEn ? 'Resets in $resetText' : '$resetText 后重置');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(label, style: theme.textTheme.bodyMedium),
+            Flexible(
+              child: Text(
+                subtitle == null ? label : '$label · $subtitle',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodyMedium,
+              ),
+            ),
+            const SizedBox(width: 8),
             Text(
               '$percent%',
               style: AppType.tabular(theme.textTheme.titleSmall!.copyWith(color: color, fontWeight: FontWeight.w700)),

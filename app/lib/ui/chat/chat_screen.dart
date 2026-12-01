@@ -1140,6 +1140,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         }
         return;
       }
+      if (choice is SlashCommandChoice) {
+        if (ownsDraft() && mounted) {
+          final sid = ref.read(currentSessionProvider);
+          if (choice.sendNow && sid != null) {
+            final running = ref.read(chatProvider(sid)).running;
+            if (!running) {
+              unawaited(ref.read(chatProvider(sid).notifier).runCommand(choice.command));
+            }
+          } else {
+            _insertText(choice.command);
+          }
+        }
+        return;
+      }
       if (choice is! AttachChoice || !ownsDraft()) return;
       if (room <= 0) {
         _toast(appL10n.chatAttachmentLimit(maxAttachments));
