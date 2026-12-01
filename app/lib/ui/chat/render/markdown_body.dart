@@ -105,9 +105,6 @@ class MarkdownBody extends StatefulWidget {
   /// 助手回复正文:当主题包声明启用阅读字体/行高时应用阅读排版。
   final bool replyTypography;
 
-  /// 表格单列最宽多少;更长的单元格在列内换行,而不是把整表拉得很长。
-  static const _maxColumnWidth = 260.0;
-
   /// A reply this long, or one that streams, is drawn in blocks of about this
   /// many characters, one GptMarkdown each behind its own repaint boundary
   /// ([MarkdownBlockSplit]): new text re-renders and repaints only the last
@@ -249,9 +246,8 @@ class MarkdownBody extends StatefulWidget {
           // 三档底色的差别只在这两个填充(设置 → 界面 → 表格底色)。
           headerBackground: tableFills.header,
           rowStripeColor: tableFills.stripe,
-          cellPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          columnWidth: const _CappedIntrinsicColumnWidth(_maxColumnWidth),
-          overflow: TableOverflow.scroll,
+          cellPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+          overflow: TableOverflow.wrap,
         ),
       ),
     );
@@ -537,6 +533,14 @@ class MarkdownBody extends StatefulWidget {
     );
   }
 
+  /// 表格零横滑：2–3 列满屏弹性折行，4 列及以上默认转逐行卡片（可一键切回横表）。
+  static Widget _tableBuilder(
+    BuildContext context,
+    List<CustomTableRow> rows,
+    TextStyle style,
+    GptMarkdownConfig config,
+  ) => _ResponsiveMarkdownTable(rows: rows, style: style, config: config);
+
   /// 标题是读屏里能逐个跳转的 header 节点。
   static Widget _headingBuilder(BuildContext context, int level, Widget content, HeadingStyle style) {
     final theme = GptMarkdownTheme.of(context);
@@ -714,6 +718,7 @@ class _MarkdownBodyState extends State<MarkdownBody> {
       inlineCodeBuilder: MarkdownBody._inlineCodeBuilder,
       checkboxBuilder: MarkdownBody._checkboxBuilder,
       headingBuilder: MarkdownBody._headingBuilder,
+      tableBuilder: MarkdownBody._tableBuilder,
       inlineLatexBuilder: MarkdownMath.inline,
       blockLatexBuilder: MarkdownMath.block,
       imageBuilder: markdownImageBuilder,
@@ -822,31 +827,6 @@ class _MarkdownBodyState extends State<MarkdownBody> {
       child: MarkdownGalleryScope(child: markdown),
     );
   }
-}
-
-/// Content-sized like an intrinsic column, bounded by the chat's width limit.
-class _CappedIntrinsicColumnWidth extends TableColumnWidth {
-  const _CappedIntrinsicColumnWidth(this.limit);
-
-  final double limit;
-
-  double _widest(Iterable<RenderBox> cells, double Function(RenderBox) measure) {
-    var widest = 0.0;
-    for (final cell in cells) {
-      final width = measure(cell);
-      if (width >= limit) return limit;
-      if (width > widest) widest = width;
-    }
-    return widest;
-  }
-
-  @override
-  double minIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
-      _widest(cells, (cell) => cell.getMinIntrinsicWidth(double.infinity));
-
-  @override
-  double maxIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
-      _widest(cells, (cell) => cell.getMaxIntrinsicWidth(double.infinity));
 }
 
 /// A reply heading in the pack's heading style. A widget of its own, so it
@@ -959,4 +939,228 @@ class _RevealStreaming extends InheritedWidget {
 
   @override
   bool updateShouldNotify(_RevealStreaming oldWidget) => streaming != oldWidget.streaming;
+}
+
+/// 响应式零横滑表格：2–3 列满屏自适应折行，4 列及以上默认转逐行卡片并支持一键切回横表。
+class _ResponsiveMarkdownTable extends StatefulWidget {
+  const _ResponsiveMarkdownTable({
+    required this.rows,
+    required this.style,
+    required this.config,
+  });
+
+  final List<CustomTableRow> rows;
+  final TextStyle style;
+  final GptMarkdownConfig config;
+
+  @override
+  State<_ResponsiveMarkdownTable> createState() => _ResponsiveMarkdownTableState();
+}
+
+class _ResponsiveMarkdownTableState extends State<_ResponsiveMarkdownTable> {
+  bool? _preferCards;
+
+  int get _colCount {
+    var cols = 0;
+    for (final row in widget.rows) {
+      if (row.fields.length > cols) cols = row.fields.length;
+    }
+    return cols;
+  }
+
+  Map<int, TableColumnWidth> _smartColumnWidths(int cols) {
+    final weights = List<double>.filled(cols, 1.0);
+    for (var c = 0; c < cols; c++) {
+      var total = 0;
+      var count = 0;
+      for (final row in widget.rows) {
+        if (c >= row.fields.length) continue;
+        final text = row.fields[c].data.replaceAll(RegExp(r'[*`_\[\]()]'), '').trim();
+        if (text.isEmpty) continue;
+        total += text.length;
+        count++;
+      }
+      final avg = count == 0 ? 4.0 : total / count;
+      weights[c] = (avg / 8.0).clamp(0.75, 2.6);
+    }
+    return {for (var c = 0; c < cols; c++) c: FlexColumnWidth(weights[c])};
+  }
+
+  Widget _cellWidget(BuildContext context, String raw, {bool bold = false, TextAlign align = TextAlign.start}) {
+    final text = raw.trim();
+    if (text.isEmpty) return const SizedBox.shrink();
+    final cellStyle = bold
+        ? widget.style.copyWith(fontWeight: FontWeight.w600, fontSize: (widget.style.fontSize ?? 15) * 0.92)
+        : widget.style.copyWith(fontSize: (widget.style.fontSize ?? 15) * 0.92);
+    return MdWidget(
+      context,
+      text,
+      false,
+      config: widget.config.copyWith(
+        scope: MarkdownScope.tableCell,
+        style: cellStyle,
+        textAlign: align,
+      ),
+    );
+  }
+
+  Widget _buildWrapTable(BuildContext context, int cols) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final tableStyle = GptMarkdownTheme.of(context).styleSheet.table;
+    final borderColor = tableStyle?.borderColor ??
+        colors.onSurface.withValues(alpha: theme.brightness == Brightness.dark ? 0.18 : 0.14);
+    final headerBg = tableStyle?.headerBackground ?? colors.surfaceContainerHighest.withValues(alpha: 0.65);
+    final stripeBg = tableStyle?.rowStripeColor;
+    final cellPadding = tableStyle?.cellPadding ?? const EdgeInsets.symmetric(horizontal: 8, vertical: 7);
+
+    var dataIdx = 0;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(AppShape.sm),
+      child: Table(
+        textDirection: widget.config.textDirection,
+        columnWidths: _smartColumnWidths(cols),
+        defaultVerticalAlignment: TableCellVerticalAlignment.top,
+        border: TableBorder.all(color: borderColor, width: tableStyle?.borderWidth ?? 0.5),
+        children: [
+          for (final row in widget.rows)
+            TableRow(
+              decoration: row.isHeader
+                  ? BoxDecoration(color: headerBg)
+                  : (stripeBg != null && (dataIdx++).isOdd)
+                      ? BoxDecoration(color: stripeBg)
+                      : null,
+              children: [
+                for (var c = 0; c < cols; c++)
+                  Padding(
+                    padding: cellPadding,
+                    child: c < row.fields.length
+                        ? _cellWidget(
+                            context,
+                            row.fields[c].data,
+                            bold: row.isHeader,
+                            align: row.fields[c].alignment,
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCardList(BuildContext context, int cols) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final borderColor = colors.onSurface.withValues(alpha: theme.brightness == Brightness.dark ? 0.16 : 0.12);
+    final cardBg = colors.surfaceContainerLow.withValues(alpha: theme.brightness == Brightness.dark ? 0.55 : 0.7);
+
+    final headerRow = widget.rows.isNotEmpty && widget.rows.first.isHeader ? widget.rows.first : null;
+    final dataRows = headerRow != null ? widget.rows.skip(1).toList() : widget.rows;
+    final headers = List<String>.generate(cols, (i) {
+      if (headerRow != null && i < headerRow.fields.length) {
+        final raw = headerRow.fields[i].data.replaceAll(RegExp(r'[*`_]'), '').trim();
+        if (raw.isNotEmpty) return raw;
+      }
+      return '列 ${i + 1}';
+    });
+
+    if (dataRows.isEmpty) return _buildWrapTable(context, cols);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 8,
+      children: [
+        for (final row in dataRows)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: cardBg,
+              borderRadius: BorderRadius.circular(AppShape.sm),
+              border: Border.all(color: borderColor, width: 0.7),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 6,
+              children: [
+                if (row.fields.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    decoration: BoxDecoration(
+                      border: Border(bottom: BorderSide(color: borderColor, width: 0.5)),
+                    ),
+                    child: _cellWidget(context, row.fields[0].data, bold: true),
+                  ),
+                for (var c = 1; c < row.fields.length; c++)
+                  if (row.fields[c].data.trim().isNotEmpty)
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 84,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 1, right: 8),
+                            child: Text(
+                              headers[c],
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: colors.onSurfaceVariant,
+                                fontWeight: FontWeight.w500,
+                                height: 1.45,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Expanded(child: _cellWidget(context, row.fields[c].data)),
+                      ],
+                    ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cols = _colCount;
+    if (cols == 0 || widget.rows.isEmpty) return const SizedBox.shrink();
+
+    final isWide = cols >= 4;
+    final showCards = isWide ? (_preferCards ?? true) : false;
+
+    if (!isWide) return _buildWrapTable(context, cols);
+
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 6,
+      children: [
+        Align(
+          alignment: Alignment.centerRight,
+          child: InkWell(
+            onTap: () => setState(() => _preferCards = !showCards),
+            borderRadius: BorderRadius.circular(999),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerHighest.withValues(alpha: 0.7),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: colors.outlineVariant.withValues(alpha: 0.5), width: 0.6),
+              ),
+              child: Text(
+                showCards ? '切回横表' : '卡片视图',
+                style: theme.textTheme.labelSmall?.copyWith(color: colors.onSurfaceVariant),
+              ),
+            ),
+          ),
+        ),
+        if (showCards) _buildCardList(context, cols) else _buildWrapTable(context, cols),
+      ],
+    );
+  }
 }
