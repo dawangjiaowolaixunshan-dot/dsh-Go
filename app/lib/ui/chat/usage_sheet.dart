@@ -181,11 +181,18 @@ Future<void> showUsageSheet(
   ModelSelection? model,
   String? speed,
   VoidCallback? onCompact,
+  String compactCommand = '/acompact',
 }) {
   return showAppSheet<void>(
     context,
     isScrollControlled: true,
-    builder: (context) => UsageSheet(sessionId: sessionId, model: model, speed: speed, onCompact: onCompact),
+    builder: (context) => UsageSheet(
+      sessionId: sessionId,
+      model: model,
+      speed: speed,
+      onCompact: onCompact,
+      compactCommand: compactCommand,
+    ),
   );
 }
 
@@ -201,7 +208,14 @@ Future<void> showUsageSheet(
 ///     本对话 …          DeepSeek 余额 …
 /// ```
 class UsageSheet extends ConsumerWidget {
-  const UsageSheet({super.key, required this.sessionId, this.model, this.speed, this.onCompact});
+  const UsageSheet({
+    super.key,
+    required this.sessionId,
+    this.model,
+    this.speed,
+    this.onCompact,
+    this.compactCommand = '/acompact',
+  });
 
   final String sessionId;
   final ModelSelection? model;
@@ -209,8 +223,11 @@ class UsageSheet extends ConsumerWidget {
   /// This conversation's decoding speed, its figure only (`117`).
   final String? speed;
 
-  /// Optional one-tap `/compact` action.
+  /// Optional one-tap compact action.
   final VoidCallback? onCompact;
+
+  /// Resolved compact slash command (e.g. `/acompact`, `/compact`, `/acp`).
+  final String compactCommand;
 
   static const _margin = EdgeInsets.symmetric(horizontal: SheetTitleBar.inset);
 
@@ -241,7 +258,7 @@ class UsageSheet extends ConsumerWidget {
                     onCompact!();
                   },
                   icon: const Icon(Icons.compress_rounded, size: 18),
-                  label: Text(isEn ? 'Compact Context (/compact)' : '一键压缩上下文 (/compact)'),
+                  label: Text(isEn ? 'Compact Context ($compactCommand)' : '一键压缩上下文 ($compactCommand)'),
                 ),
               ),
             ],
