@@ -22,6 +22,7 @@ import '../../l10n/l10n.dart';
 import '../../media/gallery.dart' show imageProviderBytes;
 import '../../state/artifact_files.dart';
 import '../../state/artifacts.dart';
+import '../../state/docx_files.dart';
 import '../../state/image_snapshots.dart';
 import '../../state/sheet_files.dart';
 import '../../state/workspace_state.dart';
@@ -93,6 +94,9 @@ enum PreviewMode {
   /// XLSX, read on the phone.
   workbook,
 
+  /// DOCX, read on the phone.
+  docx,
+
   /// CSV / TSV.
   table,
   markdown,
@@ -113,6 +117,7 @@ PreviewMode previewModeOf(String path, {bool officeToPdf = false}) {
   if (ext == 'zip') return PreviewMode.zip;
   if (ext == 'apk') return PreviewMode.apk;
   if (ext == 'xlsx' || ext == 'xlsm') return PreviewMode.workbook;
+  if (ext == 'docx') return PreviewMode.docx;
   if (ext == 'csv' || ext == 'tsv') return PreviewMode.table;
   if (isOfficePath(path)) {
     return officeToPdf ? PreviewMode.office : PreviewMode.unsupported;
@@ -478,7 +483,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     if ((mode == PreviewMode.table || mode == PreviewMode.html || mode == PreviewMode.svg) && _asText) {
       mode = PreviewMode.text;
     }
-    if (mode == PreviewMode.workbook && _asPdf) mode = PreviewMode.office;
+    if ((mode == PreviewMode.workbook || mode == PreviewMode.docx) && _asPdf) mode = PreviewMode.office;
 
     final sourceToggleAction = (rawMode == PreviewMode.html || rawMode == PreviewMode.svg)
         ? GlassIconButton(
@@ -491,6 +496,14 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
                       : (rawMode == PreviewMode.svg ? '矢量图预览' : '网页预览'))
                 : (AppLocale.isEnglish ? 'View source' : '查看源码'),
             onPressed: () => setState(() => _asText = !_asText),
+          )
+        : (rawMode == PreviewMode.docx && convert)
+        ? GlassIconButton(
+            icon: _asPdf ? Icons.article_rounded : Icons.picture_as_pdf_rounded,
+            tooltip: _asPdf
+                ? (AppLocale.isEnglish ? 'Native Word view' : '原生极速阅读')
+                : (AppLocale.isEnglish ? 'PDF layout view' : '原版式 PDF 预览'),
+            onPressed: () => setState(() => _asPdf = !_asPdf),
           )
         : null;
     final pageActions = [?sourceToggleAction, ..._actions];
@@ -604,6 +617,18 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
           office: mode == PreviewMode.office,
           revision: _revision,
           onOpen: _openElsewhere,
+        ),
+        PreviewMode.docx => _DocxPreview(
+          key: ValueKey('docx-$_revision'),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onOpen: _openElsewhere,
+          onFallbackPdf: () {
+            if (!convert) return false;
+            setState(() => _asPdf = true);
+            return true;
+          },
         ),
         PreviewMode.workbook || PreviewMode.table => _TablePreview(
           sessionId: widget.sessionId,
@@ -1188,6 +1213,126 @@ class _MarkdownDocument extends StatelessWidget {
     );
   }
 }
+
+// ── DOCX ───────────────────────────────────────────────────────────────────
+
+class _DocxPreview extends ConsumerStatefulWidget {
+  const _DocxPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    required this.onFallbackPdf,
+    this.onOpen,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final bool Function() onFallbackPdf;
+  final VoidCallback? onOpen;
+
+  @override
+  ConsumerState<_DocxPreview> createState() => _DocxPreviewState();
+}
+
+class _DocxPreviewState extends ConsumerState<_DocxPreview> {
+  DocxDocument? _doc;
+  Object? _error;
+  int _token = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_DocxPreview old) {
+    super.didUpdateWidget(old);
+    if (old.revision != widget.revision) unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final token = ++_token;
+    try {
+      final files = ref.read(artifactFilesProvider);
+      if (!files.isLocal) {
+        final source = ref.read(workspaceSourceProvider(widget.sessionId));
+        final stat = await source?.stat(widget.artifact.path);
+        if ((stat?.bytes ?? 0) > _workbookBytes) {
+          throw DshRemoteException('workspace-file/too-large', 'docx', {});
+        }
+      }
+      final file = await files.materialize(widget.sessionId, await _absolute(ref, widget.sessionId, widget.artifact));
+      final bytes = await file.readAsBytes();
+      final doc = await compute(_parseDocxInIsolate, bytes);
+      if (!mounted || token != _token) return;
+      if (doc.isEmpty && widget.onFallbackPdf()) return;
+      setState(() {
+        _doc = doc;
+        _error = null;
+      });
+    } on DocxFormatException catch (error) {
+      if (!mounted || token != _token) return;
+      if (!widget.onFallbackPdf()) setState(() => _error = error);
+    } catch (error) {
+      if (!mounted || token != _token) return;
+      if (_doc == null) setState(() => _error = error);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    if (_error case final error?) {
+      final message = error is DocxFormatException
+          ? (AppLocale.isEnglish ? 'Unable to parse this Word document directly.' : '无法直接解析此 Word 文档，可尝试用其他应用打开。')
+          : error.toString();
+      return PreviewNotice(
+        glyph: FileGlyph(name: widget.artifact.name, size: 56),
+        title: l10n.viewArtifactNoPreview,
+        message: message,
+        actionLabel: l10n.commonOpenWith,
+        onAction: widget.onOpen,
+      );
+    }
+    final doc = _doc;
+    if (doc == null) return const _Spinner();
+    if (doc.isEmpty) {
+      return PreviewNotice(
+        glyph: FileGlyph(name: widget.artifact.name, size: 56),
+        title: AppLocale.isEnglish ? 'Empty Word document' : '文档暂无文字内容',
+        message: AppLocale.isEnglish ? 'This document may contain only images or drawings.' : '该 Word 文档可能仅含图片或特殊排版，可用其他应用查看。',
+        actionLabel: l10n.commonOpenWith,
+        onAction: widget.onOpen,
+      );
+    }
+    final pad = EdgeInsets.fromLTRB(18, 14, 18, MediaQuery.paddingOf(context).bottom + 28);
+    return SelectionArea(
+      child: SingleChildScrollView(
+        padding: pad,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            MarkdownBody(text: doc.markdown),
+            if (doc.truncated) ...[
+              const SizedBox(height: 16),
+              Text(
+                AppLocale.isEnglish
+                    ? 'Long document truncated for fast preview. Open in another app or switch to PDF for full content.'
+                    : '文档较长，已截断显示前部分内容；可点击右上角切换 PDF 预览或用其他应用查看全文。',
+                style: TextStyle(fontSize: 12.5, color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+DocxDocument _parseDocxInIsolate(Uint8List bytes) => parseDocxBytes(bytes);
 
 // ── Tables ──────────────────────────────────────────────────────────────────
 
