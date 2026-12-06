@@ -225,9 +225,14 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     required this.hostId,
     required this.resolveHost,
     Stream<void>? kicks,
+    bool Function()? suppressAutoKick,
     Backoff? backoff,
-  }) : _backoff = backoff ?? Backoff() {
-    _kickSub = kicks?.listen((_) => kick());
+  }) : _backoff = backoff ?? Backoff(),
+       _suppressAutoKick = suppressAutoKick {
+    _kickSub = kicks?.listen((_) {
+      if (_suppressAutoKick?.call() ?? false) return;
+      kick();
+    });
   }
 
   final RelayBackend backend;
@@ -236,6 +241,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   /// Looks the host up in the account's (refreshed) list.
   final Future<RelayHost?> Function() resolveHost;
   final Backoff _backoff;
+  final bool Function()? _suppressAutoKick;
 
   final _statuses = StreamController<HostLinkStatus>.broadcast(sync: true);
   final _clients = StreamController<DshClient>.broadcast();
@@ -321,19 +327,19 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     }
     final previous = _client;
     _client = null;
-    if (previous != null) unawaited(previous.close().catchError((_) {}));
+    if (previous != null) _disposeClientBounded(previous);
     // States from an earlier attempt's client (closing now) are stale.
     (RelayConnectionState, HostLinkError?)? latestState;
     final client = await backend.connectHost(
       host,
       onState: (state, error) {
-        if (attempt != _attempt) return;
+        if (_closed || attempt != _attempt) return;
         latestState = (state, error);
         _onRelayState(state, error);
       },
     );
     if (_closed) {
-      await client.close();
+      _disposeClientBounded(client);
       throw StateError('link closed');
     }
     _client = client;
@@ -354,6 +360,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   /// States from the relay client. Before [open] resolves they only move the
   /// progress steps; afterwards the client's own reconnects drive the status.
   void _onRelayState(RelayConnectionState state, HostLinkError? error) {
+    if (_closed) return;
     _networkEpoch++;
     final opened = _client != null;
     switch (state) {
@@ -429,11 +436,22 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     _reconnectWatchdog = null;
   }
 
+  static const _clientCloseTimeout = Duration(seconds: 2);
+
+  static void _disposeClientBounded(DshClient client) {
+    unawaited(
+      client
+          .close()
+          .timeout(_clientCloseTimeout, onTimeout: () {})
+          .catchError((_) {}),
+    );
+  }
+
   void _forceRebuildClient(DshClient staleClient) {
     if (_closed || !identical(_client, staleClient)) return;
     _cancelReconnectWatchdog();
     _client = null;
-    unawaited(staleClient.close().catchError((_) {}));
+    _disposeClientBounded(staleClient);
     _backoff.reset();
     _emit(const HostLinkStatus(HostLinkPhase.reconnecting, attempt: 1));
     unawaited(open().then((_) {}, onError: (_) {}));
@@ -523,15 +541,20 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   @override
   Future<void> close() async {
     if (_closed) return;
+    // Synchronously fence off all future state callbacks so a dying socket or
+    // CONNECTION_REPLACED from this generation can never pollute the next one.
     _closed = true;
+    _attempt++;
     _cancelReconnectWatchdog();
     _delay.cancel();
-    await _kickSub?.cancel();
+    final kickSub = _kickSub;
+    _kickSub = null;
+    if (kickSub != null) unawaited(kickSub.cancel().catchError((_) {}));
     final client = _client;
     _client = null;
-    if (client != null) await client.close().catchError((_) {});
-    await _statuses.close();
-    await _clients.close();
+    if (client != null) _disposeClientBounded(client);
+    if (!_statuses.isClosed) unawaited(_statuses.close());
+    if (!_clients.isClosed) unawaited(_clients.close());
   }
 }
 

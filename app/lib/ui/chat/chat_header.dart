@@ -58,6 +58,7 @@ class ChatHeader extends ConsumerStatefulWidget {
     this.trailing,
     this.onOpenDrawer,
     this.onTitleTap,
+    this.onTitleLongPress,
     this.onNewChat,
     this.onCall,
     this.scrolledUnder,
@@ -78,6 +79,7 @@ class ChatHeader extends ConsumerStatefulWidget {
   final Widget? trailing;
   final VoidCallback? onOpenDrawer;
   final VoidCallback? onTitleTap;
+  final VoidCallback? onTitleLongPress;
   final VoidCallback? onNewChat;
 
   /// 「语音通话」 with this conversation; the key sits before 新对话's.
@@ -199,12 +201,15 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                   Semantics(
                     button: widget.onTitleTap != null,
                     hint: widget.onTitleTap == null ? null : l10n.chatViewChatDetails,
-                    child: GlassSurface(
-                      tier: GlassTier.chrome,
-                      style: headerButtonStyle,
-                      stadium: true,
-                      grouped: true,
-                      onTap: widget.onTitleTap,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onLongPress: widget.onTitleLongPress,
+                      child: GlassSurface(
+                        tier: GlassTier.chrome,
+                        style: headerButtonStyle,
+                        stadium: true,
+                        grouped: true,
+                        onTap: widget.onTitleTap,
                       // At least the 44 of the round key and the model
                       // chip beside it; 16 on the left, and on the right 16
                       // or the schedule clock, concentric with the end.
@@ -276,6 +281,7 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                           ),
                         ),
                       ),
+                    ),
                     ),
                   ),
                   // The agents capsule, then the model chip (a subagent

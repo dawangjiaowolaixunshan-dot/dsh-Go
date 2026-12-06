@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../l10n/l10n.dart';
 import '../remote/link_status.dart';
 import '../remote/network_watch.dart';
+import '../remote/resume_coordinator.dart';
 import '../remote/relay/relay_backend.dart';
 import '../remote/ssh/ssh_link.dart';
 import '../remote/ssh/ssh_transport.dart';
@@ -15,6 +16,7 @@ import '../runtime/container_paths.dart';
 import 'workspaces_state.dart';
 import '../runtime/runtime_state.dart';
 import '../usage/usage_stats.dart';
+import 'connection_epoch.dart';
 import 'hosts_state.dart';
 import 'permission_default_repair.dart';
 import 'provider_backend.dart';
@@ -202,6 +204,7 @@ final sshLinkFactoryProvider = Provider<SshLinkFactory>(
 /// The live link to a remote host; null for 本机 or an unknown host. Kept while
 /// something watches it (the active connection, a status row); closed after.
 final hostLinkProvider = Provider.autoDispose.family<HostLink?, HostRef>((ref, host) {
+  ref.watch(connectionEpochProvider);
   switch (host.kind) {
     case HostKind.local:
       return null;
@@ -234,6 +237,7 @@ final hostLinkProvider = Provider.autoDispose.family<HostLink?, HostRef>((ref, h
           return null;
         },
         kicks: ref.read(networkKicksProvider),
+        suppressAutoKick: () => ref.mounted && ref.read(resumeCoordinatorActiveProvider),
       );
       _observeRemoteLink(ref, link, host.kind);
       final statuses = link.statuses.listen((status) {
@@ -364,7 +368,14 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
   }
 
   /// Gives up any backoff and connects again now.
+  ///
+  /// For relay hosts, triggers an epoch-isolated soft cold reboot over fast
+  /// Relay so stale HTTP pools / half-open sockets are discarded immediately.
   void retry() {
+    if (host.kind == HostKind.relay) {
+      hardResetConnectionStackRef(ref, reason: 'manual_retry', fastRelay: true);
+      return;
+    }
     final link = ref.read(hostLinkProvider(host));
     if (link == null) return;
     final phase = link.status.phase;

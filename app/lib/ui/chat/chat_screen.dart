@@ -39,6 +39,7 @@ import '../../state/compose_inbox.dart';
 import '../../state/composer_insert.dart';
 import '../../state/phone_skill_use.dart';
 import '../../state/composer_quote.dart';
+import '../../state/connection_epoch.dart';
 import '../../state/connection_state.dart';
 import '../../state/draft_store.dart';
 import '../../state/drawer_view_state.dart';
@@ -1593,9 +1594,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final host = ref.read(activeHostProvider);
     if (host.kind == HostKind.local) {
       ref.invalidate(localConnectionProvider);
+    } else if (host.kind == HostKind.relay) {
+      _softRebootRemote(reason: 'manual_tap');
     } else {
       ref.read(remoteConnectionProvider(host).notifier).retry();
     }
+  }
+
+  /// 0.5-second in-process soft cold reboot for remote hosts (equivalent to
+  /// force-killing and relaunching the app without leaving the current chat).
+  void _softRebootRemote({required String reason}) {
+    Feel.tick();
+    hardResetConnectionStack(ref, reason: reason, fastRelay: true);
+    _toast('正在闪电重连远程主机…');
   }
 
   void _onSuggestion(ChatSuggestion suggestion) {
@@ -2096,9 +2107,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                         onCall: isChild ? null : _callFromHeader,
                         // The title pill opens the whole session's details (on a
                         // wide window it folds and unfolds the panel beside us).
-                        onTitleTap: sessionId == null
-                            ? null
+                        // When a remote host is disconnected or on the new-chat
+                        // screen, tapping it triggers a sub-second soft reboot.
+                        onTitleTap: !local && !connected
+                            ? () => _softRebootRemote(reason: 'header_tap')
+                            : sessionId == null
+                            ? (!local ? () => _softRebootRemote(reason: 'header_tap') : null)
                             : () => SessionDetailPage.open(context, sessionId, toggle: true),
+                        // Long-pressing the title pill on any remote host forces
+                        // an immediate epoch-isolated soft cold reboot.
+                        onTitleLongPress: local
+                            ? null
+                            : () => _softRebootRemote(reason: 'header_long_press'),
                         // A phone's conversation has no room for it beside its title: the
                         // model is shown and picked at the composer's foot while typing.
                         // A new chat's title is only 「新对话」, so the model takes the

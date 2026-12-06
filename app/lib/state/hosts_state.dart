@@ -11,6 +11,7 @@ import '../remote/link_status.dart';
 import '../remote/relay/dsh_remote_backend.dart';
 import 'android_features.dart';
 import 'app_info.dart';
+import 'connection_epoch.dart';
 import '../remote/relay/relay_backend.dart';
 import '../remote/relay/webrtc_peer.dart';
 import '../remote/secret_store.dart';
@@ -480,6 +481,10 @@ final relayServerProvider = NotifierProvider<RelayServerController, String?>(Rel
 /// The relay client (`packages/dsh_remote`) for the chosen server. Tests
 /// override with a fake; [UnavailableRelayBackend] turns the native relay off.
 final relayBackendProvider = Provider<RelayBackend>((ref) {
+  // Watching connectionEpochProvider forces a brand-new RemoteAccount and a
+  // fresh dart:io HttpClient pool whenever a soft cold reboot is triggered.
+  ref.watch(connectionEpochProvider);
+  final forceRelayOnce = ref.read(fastRelayResumeProvider.notifier).consume();
   final history = ref.read(remoteCompactHistoryProvider.notifier);
   final backend = DshRemoteRelayBackend(
     secrets: ref.watch(secretStoreProvider),
@@ -488,6 +493,7 @@ final relayBackendProvider = Provider<RelayBackend>((ref) {
     // flutter_webrtc has no HarmonyOS implementation: straight to the relay,
     // not two handshakes that fail on the way there.
     peerConnector: ref.watch(webRtcAvailableProvider) ? flutterPeerConnector : null,
+    forceRelayOnce: forceRelayOnce,
     loadCompactHistory: () async {
       await history.ready;
       return ref.read(remoteCompactHistoryProvider);
