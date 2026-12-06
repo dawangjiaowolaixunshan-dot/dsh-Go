@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../remote/link_status.dart';
 import '../state/connection_epoch.dart';
 import '../state/connection_state.dart';
 import '../state/hosts_state.dart';
@@ -36,6 +38,8 @@ class AppResumeCoordinatorHost extends ConsumerStatefulWidget {
     this.shortResumeDelay = const Duration(milliseconds: 250),
     this.shortProbeTimeout = const Duration(milliseconds: 1800),
     this.longResumeDelay = const Duration(milliseconds: 400),
+    this.foregroundNetDebounce = const Duration(milliseconds: 800),
+    this.connectingGraceTimeout = const Duration(milliseconds: 1500),
     this.dnsLookupTimeout = const Duration(milliseconds: 1500),
     this.dnsRetryDelay = const Duration(milliseconds: 300),
     this.lookupHost,
@@ -46,6 +50,8 @@ class AppResumeCoordinatorHost extends ConsumerStatefulWidget {
   final Duration shortResumeDelay;
   final Duration shortProbeTimeout;
   final Duration longResumeDelay;
+  final Duration foregroundNetDebounce;
+  final Duration connectingGraceTimeout;
   final Duration dnsLookupTimeout;
   final Duration dnsRetryDelay;
   final Future<List<InternetAddress>> Function(String host)? lookupHost;
@@ -73,7 +79,6 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
       if (mounted) _activeController.setActive(true);
     });
     _lifecycle = AppLifecycleListener(
-      onHide: _onLeaveForeground,
       onPause: _onLeaveForeground,
       onResume: _onResume,
     );
@@ -111,27 +116,38 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
     final previous = _lastConnectivity;
     _lastConnectivity = results;
     if (previous == null) return;
-    if (_sameInterfaces(previous, results)) return;
+    final prevPhysical = _physicalInterfaces(previous);
+    final currPhysical = _physicalInterfaces(results);
+    final recoveredFromNone =
+        (prevPhysical.isEmpty || previous.contains(ConnectivityResult.none)) &&
+        currPhysical.isNotEmpty &&
+        !results.contains(ConnectivityResult.none);
+    if (_sameInterfaceSets(prevPhysical, currPhysical) && !recoveredFromNone) {
+      return;
+    }
     if (_backgroundedAt != null) {
       _networkChangedWhileAway = true;
       return;
     }
-    // Foreground network switch (e.g. Wi-Fi <-> 5G): debounce briefly then soft-reboot relay.
-    if (results.contains(ConnectivityResult.none)) return;
+    if (currPhysical.isEmpty || results.contains(ConnectivityResult.none)) return;
     if (ref.read(activeHostProvider).kind != HostKind.relay) return;
     _foregroundNetDebounce?.cancel();
     final seq = ++_resumeSeq;
-    _foregroundNetDebounce = Timer(widget.longResumeDelay, () {
+    _foregroundNetDebounce = Timer(widget.foregroundNetDebounce, () {
       if (!mounted || seq != _resumeSeq) return;
       unawaited(_recoverWithGate(seq: seq, reason: 'foreground_network_switch'));
     });
   }
 
-  static bool _sameInterfaces(List<ConnectivityResult> a, List<ConnectivityResult> b) {
-    if (a.length != b.length) return false;
-    final setA = a.toSet();
-    final setB = b.toSet();
-    return setA.length == setB.length && setA.containsAll(setB);
+  static Set<ConnectivityResult> _physicalInterfaces(List<ConnectivityResult> results) {
+    return {
+      for (final r in results)
+        if (r == ConnectivityResult.wifi || r == ConnectivityResult.mobile || r == ConnectivityResult.ethernet) r,
+    };
+  }
+
+  static bool _sameInterfaceSets(Set<ConnectivityResult> a, Set<ConnectivityResult> b) {
+    return a.length == b.length && a.containsAll(b);
   }
 
   void _onResume() {
@@ -155,32 +171,11 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
   }
 
   Future<void> _handleShortResume({required int seq, required Duration awayDuration}) async {
-    debugPrint('[dsh-resume] short resume (${awayDuration.inMilliseconds}ms away), waiting ${widget.shortResumeDelay.inMilliseconds}ms');
+    debugPrint(
+      '[dsh-resume] short resume (${awayDuration.inMilliseconds}ms away), waiting ${widget.shortResumeDelay.inMilliseconds}ms',
+    );
     await Future<void>.delayed(widget.shortResumeDelay);
-    if (!mounted || seq != _resumeSeq) return;
-    if (ref.read(activeHostProvider).kind != HostKind.relay) return;
-
-    final connAsync = ref.read(activeConnectionProvider);
-    final client = connAsync.value?.client;
-    final host = ref.read(activeHostProvider);
-    final link = ref.read(hostLinkProvider(host));
-    if (client == null || link == null || !link.status.isConnected) {
-      debugPrint('[dsh-resume] short resume: link not connected, triggering fast soft reboot');
-      hardResetConnectionStack(ref, reason: 'short_resume_not_connected', fastRelay: true);
-      return;
-    }
-
-    try {
-      // Real business RPC probe with hard timeout instead of trusting local socket flags.
-      await client.listSessions().timeout(widget.shortProbeTimeout);
-      if (!mounted || seq != _resumeSeq) return;
-      debugPrint('[dsh-resume] short resume: RPC probe succeeded, refreshing sessions silently');
-      unawaited(ref.read(sessionsProvider.notifier).refresh().catchError((_) {}));
-    } catch (e) {
-      if (!mounted || seq != _resumeSeq) return;
-      debugPrint('[dsh-resume] short resume: RPC probe failed ($e), triggering fast soft reboot');
-      hardResetConnectionStack(ref, reason: 'short_resume_rpc_dead', fastRelay: true);
-    }
+    await _probeOrHardReset(seq: seq, reason: 'short_resume');
   }
 
   Future<void> _handleLongResume({
@@ -188,7 +183,9 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
     required Duration awayDuration,
     required String reason,
   }) async {
-    debugPrint('[dsh-resume] $reason (${awayDuration.inSeconds}s away), waiting ${widget.longResumeDelay.inMilliseconds}ms');
+    debugPrint(
+      '[dsh-resume] $reason (${awayDuration.inSeconds}s away), waiting ${widget.longResumeDelay.inMilliseconds}ms',
+    );
     await Future<void>.delayed(widget.longResumeDelay);
     if (!mounted || seq != _resumeSeq) return;
     await _recoverWithGate(seq: seq, reason: reason);
@@ -202,10 +199,93 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
     if (relayHost != null && relayHost.isNotEmpty) {
       await _waitForNetworkReady(relayHost, seq: seq);
     }
-    if (!mounted || seq != _resumeSeq) return;
-    if (ref.read(activeHostProvider).kind != HostKind.relay) return;
+    await _probeOrHardReset(seq: seq, reason: reason);
+  }
 
-    hardResetConnectionStack(ref, reason: reason, fastRelay: true);
+  Future<void> _probeOrHardReset({required int seq, required String reason}) async {
+    if (!mounted || seq != _resumeSeq) return;
+    final host = ref.read(activeHostProvider);
+    if (host.kind != HostKind.relay) return;
+
+    final connAsync = ref.read(activeConnectionProvider);
+    final client = connAsync.value?.client;
+    final link = ref.read(hostLinkProvider(host));
+    if (client == null ||
+        link == null ||
+        client.mux.state == DshConnectionState.closed ||
+        link.status.phase == HostLinkPhase.failed) {
+      debugPrint('[dsh-resume] $reason: link/client dead or missing, triggering fast soft reboot');
+      hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: true);
+      return;
+    }
+
+    if (!link.status.isConnected) {
+      debugPrint(
+        '[dsh-resume] $reason: link in ${link.status.phase.name}, observing up to ${widget.connectingGraceTimeout.inMilliseconds}ms',
+      );
+      final recovered = await _waitForLinkConnected(link, seq: seq);
+      if (!mounted || seq != _resumeSeq) return;
+      if (ref.read(activeHostProvider) != host) return;
+      if (!recovered) {
+        debugPrint('[dsh-resume] $reason: link stayed ${link.status.phase.name}, triggering fast soft reboot');
+        hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: true);
+        return;
+      }
+    }
+
+    final liveClient = ref.read(activeConnectionProvider).value?.client ?? link.currentClient;
+    if (liveClient == null || liveClient.mux.state == DshConnectionState.closed) {
+      debugPrint('[dsh-resume] $reason: client closed before probe, triggering fast soft reboot');
+      hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: true);
+      return;
+    }
+
+    try {
+      // Real business RPC probe with hard timeout instead of trusting local socket flags.
+      await liveClient.listSessions().timeout(widget.shortProbeTimeout);
+      if (!mounted || seq != _resumeSeq) return;
+      debugPrint('[dsh-resume] $reason: RPC probe succeeded, keeping live connection and refreshing sessions');
+      unawaited(ref.read(sessionsProvider.notifier).refresh().catchError((_) {}));
+    } catch (e) {
+      if (!mounted || seq != _resumeSeq) return;
+      debugPrint('[dsh-resume] $reason: RPC probe failed ($e), triggering fast soft reboot');
+      hardResetConnectionStack(ref, reason: '${reason}_rpc_dead', fastRelay: true);
+    }
+  }
+
+  Future<bool> _waitForLinkConnected(HostLink link, {required int seq}) async {
+    if (link.status.isConnected) return true;
+    if (link.status.phase == HostLinkPhase.failed) return false;
+    final completer = Completer<bool>();
+    late final StreamSubscription<HostLinkStatus> sub;
+    final timer = Timer(widget.connectingGraceTimeout, () {
+      if (!completer.isCompleted) completer.complete(false);
+    });
+    sub = link.statuses.listen(
+      (status) {
+        if (!mounted || seq != _resumeSeq) {
+          if (!completer.isCompleted) completer.complete(false);
+          return;
+        }
+        if (status.isConnected) {
+          if (!completer.isCompleted) completer.complete(true);
+        } else if (status.phase == HostLinkPhase.failed) {
+          if (!completer.isCompleted) completer.complete(false);
+        }
+      },
+      onDone: () {
+        if (!completer.isCompleted) completer.complete(false);
+      },
+      onError: (_) {
+        if (!completer.isCompleted) completer.complete(false);
+      },
+    );
+    try {
+      return await completer.future;
+    } finally {
+      timer.cancel();
+      await sub.cancel();
+    }
   }
 
   String? _resolveRelayHost() {

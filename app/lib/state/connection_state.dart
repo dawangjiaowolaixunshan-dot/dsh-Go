@@ -320,6 +320,13 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
   Future<HostConnection?> build() async {
     final link = ref.watch(hostLinkProvider(host));
     if (link == null) return null;
+    if (state.hasValue) {
+      final prevClient = state.value?.client;
+      if (prevClient != null &&
+          (!identical(prevClient, link.currentClient) || prevClient.mux.state == DshConnectionState.closed)) {
+        state = const AsyncLoading();
+      }
+    }
     var name = ref.read(hostNameProvider(host));
 
     HostConnection wrap(DshClient client) => HostConnection(
@@ -597,11 +604,19 @@ final connectionDiagnosticsProvider = Provider((ref) {
 /// [HostConnection] once ready.
 final activeConnectionProvider = Provider<AsyncValue<HostConnection?>>((ref) {
   final host = ref.watch(activeHostProvider);
-  final connection = _connectionForHost(ref, host);
+  final connection = _sanitizeStaleConnection(_connectionForHost(ref, host));
   ref.read(connectionDiagnosticsProvider)._observe(ref, host, connection);
-  // Rebuilds can retain the previous value after its client has been disposed.
   return connection;
 });
+
+AsyncValue<HostConnection?> _sanitizeStaleConnection(AsyncValue<HostConnection?> connection) {
+  final staleClient = connection.value?.client;
+  if (staleClient != null && staleClient.mux.state == DshConnectionState.closed) {
+    if (connection.isLoading) return const AsyncLoading();
+    if (connection.hasError) return AsyncError(connection.error!, connection.stackTrace!);
+  }
+  return connection;
+}
 
 AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
   switch (host.kind) {
