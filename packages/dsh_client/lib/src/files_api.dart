@@ -14,8 +14,10 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'carrier.dart';
@@ -93,6 +95,7 @@ extension DshFilesApi on DshClient {
     required FutureOr<void> Function(Uint8List chunk) onChunk,
     void Function(int received, int? total)? onProgress,
     int? maxBytes,
+    int prefetch = 1,
   }) async {
     final stat = await statFile(sessionId, path);
     final total = stat.bytes;
@@ -121,6 +124,7 @@ extension DshFilesApi on DshClient {
         maxBytes,
         total,
         stat.version.isEmpty ? null : stat.version,
+        prefetch: prefetch,
       );
     } on DshProtocolException {
       // An HTTP answer this client cannot decode: the plain file route, if
@@ -164,9 +168,125 @@ extension DshFilesApi on DshClient {
     void Function(int received, int? total)? onProgress,
     int? maxBytes,
     int? total,
-    String? expectedVersion,
-  ) async {
+    String? expectedVersion, {
+    int prefetch = 1,
+  }) async {
+    final maxInFlight = prefetch.clamp(1, 6);
+    if (maxInFlight <= 1 || total == null || total <= fileWindowBytes) {
+      return _readWindowsSerial(
+        sessionId,
+        path,
+        onChunk,
+        onProgress,
+        maxBytes,
+        total,
+        expectedVersion,
+        startOffset: 0,
+      );
+    }
+
+    Future<Map<String, Object?>> requestWindow(int offset, int length) => rpc
+        .call('workspaceFiles/readBytes', {
+          'workspaceFileScopeId': sessionId,
+          'path': path,
+          'options': {
+            'range': {'offset': offset, 'length': length},
+          },
+        })
+        .then(asMapOrEmpty);
+
+    final pending = Queue<({int requestedLength, Future<Map<String, Object?>> future})>();
+    void drainPending() {
+      while (pending.isNotEmpty) {
+        final entry = pending.removeFirst();
+        unawaited(entry.future.then<void>((_) {}, onError: (_, _) {}));
+      }
+    }
+
+    var nextRequestOffset = 0;
+    final requestCap = maxBytes == null ? total : math.min(total, maxBytes);
+    void enqueueUpToLimit() {
+      while (pending.length < maxInFlight && nextRequestOffset < requestCap) {
+        final length = math.min(fileWindowBytes, requestCap - nextRequestOffset);
+        final future = requestWindow(nextRequestOffset, length);
+        pending.addLast((requestedLength: length, future: future));
+        nextRequestOffset += length;
+      }
+    }
+
     var offset = 0;
+    var versionRef = expectedVersion;
+    try {
+      enqueueUpToLimit();
+      while (pending.isNotEmpty) {
+        final current = pending.removeFirst();
+        final value = await current.future;
+        final version = asString(value['version']);
+        if (version != null && version.isNotEmpty) {
+          if (versionRef != null && version != versionRef) {
+            throw DshRemoteException('workspace-file/changed', '"$path" changed while reading', {'path': path});
+          }
+          versionRef ??= version;
+        }
+        final raw = value['data'];
+        final data = raw is String && raw.length > 256 * 1024 ? await _decodeLargeFileWindow(raw) : _bytesOf(raw);
+        final nextOffset = offset + data.length;
+        if (maxBytes != null && nextOffset > maxBytes) {
+          throw DshRemoteException('workspace-file/too-large', '"$path" exceeds $maxBytes bytes', {
+            'path': path,
+            'limit': maxBytes,
+          });
+        }
+        if (data.isNotEmpty) await onChunk(data);
+        offset = nextOffset;
+        onProgress?.call(offset, asInt(value['bytes']) ?? total);
+        if (value['eof'] == true || data.isEmpty) {
+          return offset;
+        }
+        // If a Host caps responses below fileWindowBytes, pre-queued offsets
+        // would skip bytes; discard them cleanly and finish serially.
+        if (data.length < current.requestedLength) {
+          drainPending();
+          return await _readWindowsSerial(
+            sessionId,
+            path,
+            onChunk,
+            onProgress,
+            maxBytes,
+            total,
+            versionRef,
+            startOffset: offset,
+          );
+        }
+        enqueueUpToLimit();
+      }
+      // File grew beyond initial stat.bytes without setting eof; continue serially.
+      return await _readWindowsSerial(
+        sessionId,
+        path,
+        onChunk,
+        onProgress,
+        maxBytes,
+        total,
+        versionRef,
+        startOffset: offset,
+      );
+    } finally {
+      drainPending();
+    }
+  }
+
+  Future<int> _readWindowsSerial(
+    String sessionId,
+    String path,
+    FutureOr<void> Function(Uint8List chunk) onChunk,
+    void Function(int received, int? total)? onProgress,
+    int? maxBytes,
+    int? total,
+    String? expectedVersion, {
+    required int startOffset,
+  }) async {
+    var offset = startOffset;
     while (true) {
       final value = asMapOrEmpty(
         await rpc.call('workspaceFiles/readBytes', {

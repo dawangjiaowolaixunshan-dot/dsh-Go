@@ -9,9 +9,11 @@ import 'package:url_launcher/url_launcher.dart';
 import '../l10n/l10n.dart';
 import '../remote/link_status.dart';
 import '../remote/relay/dsh_remote_backend.dart';
+import 'android_features.dart';
 import 'app_info.dart';
 import 'connection_epoch.dart';
 import '../remote/relay/relay_backend.dart';
+import '../remote/relay/webrtc_peer.dart';
 import '../remote/secret_store.dart';
 import '../remote/ssh/ssh_host_config.dart';
 import '../remote/ssh/ssh_transport.dart';
@@ -488,10 +490,11 @@ final relayBackendProvider = Provider<RelayBackend>((ref) {
     secrets: ref.watch(secretStoreProvider),
     serverUrl: ref.watch(relayServerProvider),
     clientVersion: AppInfo.version.split('+').first,
-    // Desktop hosts run Relay-only; skip WebRTC ICE probing on initial connect,
-    // soft reboot, and in-session DshMux auto-reconnects.
-    peerConnector: null,
-    direct: false,
+    // Enable direct LAN/P2P on platforms with WebRTC (non-HarmonyOS).
+    // Route selection skips WebRTC on cellular and omits slow TURN retries,
+    // while fast-relay soft reboot still bypasses ICE on foreground resume.
+    peerConnector: ref.watch(webRtcAvailableProvider) ? flutterPeerConnector : null,
+    direct: true,
     forceRelayOnce: forceRelayOnce,
     loadCompactHistory: () async {
       await history.ready;

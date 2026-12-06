@@ -47,8 +47,8 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
              },
              platform: 'dsh-app-android',
              clientVersion: clientVersion,
-             directTimeout: const Duration(milliseconds: 2500),
-             iceServersTimeout: const Duration(seconds: 2),
+             directTimeout: const Duration(milliseconds: 1800),
+             iceServersTimeout: const Duration(milliseconds: 1500),
              onDirectFallback: (_) => debugPrint('[dsh-remote] automatic transport fallback'),
            ) {
     this.direct = direct && !forceRelayOnce;
