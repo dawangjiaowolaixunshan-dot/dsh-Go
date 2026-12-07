@@ -23,6 +23,7 @@ import '../../state/sheet_files.dart';
 import '../../state/workspace_state.dart';
 import '../common/capsule_chip.dart';
 import '../files/file_glyph.dart';
+import '../files/folder_link_router.dart' show openWorkspaceLinkPath;
 import '../files/table_view.dart';
 import '../session/workspace_files.dart' show formatBytes;
 import '../share/share_entry.dart' show shareArtifact;
@@ -228,12 +229,17 @@ Future<Artifact> _absolute(WidgetRef ref, String sessionId, Artifact artifact) a
     ),
     'workspace-file/too-large' => (title: appL10n.viewArtifactLarge, message: null, fix: _Fix.open),
     'workspace-file/not-found' || 'missing' => (title: appL10n.viewArtifactMissing, message: null, fix: _Fix.none),
-    'workspace-file/not-regular-file' => (title: appL10n.viewArtifactNotFile, message: null, fix: _Fix.none),
+    'workspace-file/not-regular-file' => (title: appL10n.viewArtifactNotFile, message: null, fix: _Fix.folder),
+    'workspace-file/outside-workspace' || 'WORKSPACE_PATH_DENIED' => (
+      title: '该路径在当前工作区之外',
+      message: '可一键匹配已有工作区或将其加为工作区后打开',
+      fix: _Fix.folder,
+    ),
     _ => (title: appL10n.viewArtifactOpenFailed, message: artifactErrorText(error), fix: _Fix.retry),
   };
 }
 
-enum _Fix { none, retry, open }
+enum _Fix { none, retry, open, folder }
 
 /// 一个文件的预览页:图片可缩放,PDF 逐页显示,Markdown 排版显示,文本带行号,
 /// 表格固定表头。右上角:分享和更多操作(打开、存到「下载」、复制路径)。
@@ -643,6 +649,7 @@ Widget _noticeFor(
   required Artifact artifact,
   VoidCallback? onRetry,
   VoidCallback? onOpen,
+  VoidCallback? onOpenFolder,
   int? bytes,
   bool sized = true,
 }) {
@@ -658,6 +665,7 @@ Widget _noticeFor(
       _Fix.none => AppIcons.deleted,
       _Fix.retry => AppIcons.error,
       _Fix.open => null,
+      _Fix.folder => AppIcons.folder,
     },
     title: problem.title,
     message: tooLarge
@@ -669,8 +677,13 @@ Widget _noticeFor(
       _Fix.none => null,
       _Fix.retry => appL10n.commonRetry,
       _Fix.open => appL10n.commonOpenWith,
+      _Fix.folder => onOpenFolder == null ? null : '打开文件夹',
     },
-    onAction: problem.fix == _Fix.retry ? onRetry : onOpen,
+    onAction: switch (problem.fix) {
+      _Fix.retry => onRetry,
+      _Fix.folder => onOpenFolder,
+      _ => onOpen,
+    },
   );
 }
 
@@ -924,6 +937,14 @@ class _TextPreviewState extends ConsumerState<_TextPreview> {
             unawaited(_load());
           },
           onOpen: widget.onOpen,
+          onOpenFolder: () => unawaited(
+            openWorkspaceLinkPath(
+              context,
+              sessionId: widget.sessionId,
+              path: artifact.path,
+              forceFolderCheck: true,
+            ),
+          ),
         ),
       );
     } else if (!_loaded) {

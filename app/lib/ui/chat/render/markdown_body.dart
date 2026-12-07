@@ -20,7 +20,7 @@ import '../../common/streaming_cursor.dart';
 import '../../theme/app_icons.dart';
 import '../../plugins/native/native_taps.dart' show openConfirmedLink;
 import '../../theme/theme.dart';
-import '../artifact_preview.dart';
+import '../../files/folder_link_router.dart' show openWorkspaceLinkPath;
 import '../dsh_ui/dsh_ui.dart';
 import 'code_block.dart';
 import 'markdown_blocks.dart';
@@ -310,19 +310,14 @@ class MarkdownBody extends StatefulWidget {
   }
 
   static void _preview(BuildContext context, String sessionId, String path) {
+    final scope = MarkdownImageScope.maybeOf(context);
     unawaited(
-      openPreview(
+      openWorkspaceLinkPath(
         context,
-        ArtifactPreviewPage(
-          sessionId: sessionId,
-          artifact: Artifact(
-            path: path,
-            origin: ArtifactOrigin.linked,
-            turn: MarkdownImageScope.maybeOf(context)?.turn ?? 0,
-            snapshotImage:
-                MarkdownImageScope.maybeOf(context)?.turn != null && artifactKindOf(path) == ArtifactKind.image,
-          ),
-        ),
+        sessionId: sessionId,
+        path: path,
+        turn: scope?.turn ?? 0,
+        allowSnapshotImage: scope?.turn != null,
       ),
     );
   }
