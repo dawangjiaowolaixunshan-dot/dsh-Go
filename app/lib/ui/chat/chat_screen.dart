@@ -1139,6 +1139,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         }
         return;
       }
+      if (choice is SlashCommandChoice) {
+        if (ownsDraft() && mounted) {
+          final sid = ref.read(currentSessionProvider);
+          if (choice.sendNow && sid != null) {
+            final running = ref.read(chatProvider(sid)).running;
+            if (!running) {
+              final cmd = choice.command == '/compact' ? _resolveCompactCommand(sid) : choice.command;
+              unawaited(ref.read(chatProvider(sid).notifier).runCommand(cmd));
+            }
+          } else {
+            _insertText(choice.command);
+          }
+        }
+        return;
+      }
       if (choice is! AttachChoice || !ownsDraft()) return;
       if (room <= 0) {
         _toast(appL10n.chatAttachmentLimit(maxAttachments));
@@ -1526,9 +1541,31 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     }
   }
 
+  String _resolveCompactCommand(String sessionId) {
+    final names = ref.read(slashCommandsProvider(sessionId)).map((c) => c.name.toLowerCase()).toSet();
+    if (names.contains('acompact')) return '/acompact';
+    if (names.contains('compact')) return '/compact';
+    if (names.contains('acp')) return '/acp';
+    return '/acompact';
+  }
+
+  void _compactSession(String sessionId) {
+    final chat = ref.read(chatProvider(sessionId));
+    if (chat.running) return;
+    unawaited(ref.read(chatProvider(sessionId).notifier).runCommand(_resolveCompactCommand(sessionId)));
+  }
+
   void _openUsage(String sessionId, ModelSelection? model) {
-    final turns = ref.read(chatProvider(sessionId)).turns;
-    showUsageSheet(context, sessionId: sessionId, model: model, speed: speedFigure(tracesTokensPerSecond(turns)));
+    final chat = ref.read(chatProvider(sessionId));
+    final turns = chat.turns;
+    showUsageSheet(
+      context,
+      sessionId: sessionId,
+      model: model,
+      speed: speedFigure(tracesTokensPerSecond(turns)),
+      onCompact: chat.running ? null : () => _compactSession(sessionId),
+      compactCommand: _resolveCompactCommand(sessionId),
+    );
   }
 
   /// The header's 语音通话 key: a call with the conversation on screen.
