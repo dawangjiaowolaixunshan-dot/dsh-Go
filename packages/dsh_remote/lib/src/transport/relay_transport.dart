@@ -681,7 +681,7 @@ class RelayTransport implements LeaseAwareTransport {
   void checkControlHealth() {
     // The deadline also applies while Control is detached or the app was suspended.
     if (_lease?.isValid == false || !_controlReady) return;
-    final timeoutMs = math.max(15000, _heartbeatMs * 3);
+    final timeoutMs = math.max(15000, (_heartbeatMs * 1.8).round());
     if (DateTime.now().difference(_lastReceived).inMilliseconds >= timeoutMs) {
       _controlLost(const RemoteTransportClosed('HEARTBEAT_TIMEOUT', 'Control heartbeat timed out.', closeCode: 4009));
     }

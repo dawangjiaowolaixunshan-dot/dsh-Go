@@ -43,6 +43,8 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
              },
              platform: 'dsh-app-android',
              clientVersion: clientVersion,
+             directTimeout: const Duration(milliseconds: 2500),
+             iceServersTimeout: const Duration(seconds: 2),
              onDirectFallback: (_) => debugPrint('[dsh-remote] automatic transport fallback'),
            ) {
     this.direct = direct;
@@ -74,9 +76,8 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
       Duration(seconds: 2),
       Duration(seconds: 4),
       Duration(seconds: 8),
+      Duration(seconds: 12),
       Duration(seconds: 15),
-      Duration(seconds: 30),
-      Duration(seconds: 60),
     ],
   );
 
@@ -275,7 +276,7 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
     return account.connectHost(
       target,
       muxOptions: _muxOptions,
-      timeout: const Duration(seconds: 45),
+      timeout: const Duration(seconds: 25),
       confirmNewHost: (h) async => approves(h.id, h.fingerprint),
       onState: onState == null
           ? null

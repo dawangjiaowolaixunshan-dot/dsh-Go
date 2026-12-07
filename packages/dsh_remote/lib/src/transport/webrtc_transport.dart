@@ -180,7 +180,10 @@ class WebRtcTransport implements LeaseAwareTransport {
     }
     const ceiling = Duration(seconds: 15);
     final serverTimeout = _control.webrtcFallbackTimeout;
-    final timeout = serverTimeout == null ? localTimeout : (serverTimeout > ceiling ? ceiling : serverTimeout);
+    final boundedServer = serverTimeout == null ? localTimeout : (serverTimeout > ceiling ? ceiling : serverTimeout);
+    // Keep the shorter of the server budget and our local fast-fallback deadline
+    // so an unreachable LAN/P2P path never stalls mobile reconnects for 8-15 s.
+    final timeout = boundedServer < localTimeout ? boundedServer : localTimeout;
     final RemotePeerConnection peer;
     try {
       // The deadline includes native creation and offer generation: either

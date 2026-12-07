@@ -419,8 +419,8 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
     }
   }
 
-  static const _resumeProbeTimeout = Duration(seconds: 4);
-  static const _reconnectWatchdogTimeout = Duration(seconds: 5);
+  static const _resumeProbeTimeout = Duration(seconds: 3);
+  static const _reconnectWatchdogTimeout = Duration(seconds: 12);
   bool _probing = false;
   Timer? _reconnectWatchdog;
 
