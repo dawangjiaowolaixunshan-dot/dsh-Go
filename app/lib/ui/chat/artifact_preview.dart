@@ -375,6 +375,8 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
   int _watchEpoch = 0;
   int _selectionEpoch = 0;
   late int _index = widget.initial;
+  late String _effectiveSessionId = widget.sessionId;
+  bool _resolvingScope = false;
 
   List<Artifact> get _images => widget.gallery ?? [widget.artifact];
   Artifact get _artifact => _images[_index];
@@ -382,6 +384,37 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
   @override
   void initState() {
     super.initState();
+    unawaited(_ensureScopeAndFollow());
+  }
+
+  Future<void> _ensureScopeAndFollow() async {
+    final epoch = _selectionEpoch;
+    final path = _artifact.path;
+    final currentRoot = ref.read(workspaceRootProvider(_effectiveSessionId));
+    final needsExternalScope =
+        !_artifact.snapshotImage &&
+        path.startsWith('/') &&
+        (currentRoot == null ||
+            currentRoot.isEmpty ||
+            (path != currentRoot && !path.startsWith('${currentRoot.endsWith('/') ? currentRoot : '$currentRoot/'}')));
+    if (needsExternalScope) {
+      if (mounted) setState(() => _resolvingScope = true);
+      try {
+        final sid = await ensureSessionForExternalPath(ref, path, currentSessionId: widget.sessionId);
+        if (!mounted || epoch != _selectionEpoch) return;
+        if (sid != null && sid.isNotEmpty && sid != _effectiveSessionId) {
+          _effectiveSessionId = sid;
+          _revision++;
+        }
+      } catch (_) {
+        // Keep original sessionId and let child preview report any real error.
+      } finally {
+        if (mounted && epoch == _selectionEpoch) {
+          setState(() => _resolvingScope = false);
+        }
+      }
+    }
+    if (!mounted || epoch != _selectionEpoch) return;
     _follow();
   }
 
@@ -416,15 +449,16 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
       _asPdf = false;
       _source = false;
       _busy = false;
+      _effectiveSessionId = widget.sessionId;
     });
-    _follow();
+    unawaited(_ensureScopeAndFollow());
   }
 
   /// Watches the file: a new version reloads, deletion says so.
   void _follow() {
     if (_artifact.snapshotImage) return;
     final epoch = _watchEpoch;
-    final source = ref.read(workspaceSourceProvider(widget.sessionId));
+    final source = ref.read(workspaceSourceProvider(_effectiveSessionId));
     if (source == null) return;
     _watch = source
         .watch(_artifact.path)
@@ -466,7 +500,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     setState(() => _busy = true);
     final epoch = _selectionEpoch;
     try {
-      await runArtifactAction(context, ref, sessionId: widget.sessionId, artifact: _artifact, action: action);
+      await runArtifactAction(context, ref, sessionId: _effectiveSessionId, artifact: _artifact, action: action);
     } finally {
       if (mounted && epoch == _selectionEpoch) setState(() => _busy = false);
     }
@@ -498,7 +532,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
   /// The folder the file is in: relative to the workspace when it is in it
   /// (「工作区」 at its top), else as the Host names it.
   String _where() {
-    final root = ref.watch(workspaceRootProvider(widget.sessionId));
+    final root = ref.watch(workspaceRootProvider(_effectiveSessionId));
     final path = _artifact.path;
     if (root != null && path.startsWith('$root/')) {
       return _folderOf(path.substring(root.length + 1)) ?? context.l10n.viewWorkspace;
@@ -509,12 +543,21 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
 
   @override
   Widget build(BuildContext context) {
-    ref.listen(workspaceSourceProvider(widget.sessionId), (_, _) {
+    ref.listen(workspaceSourceProvider(_effectiveSessionId), (_, _) {
       // Keep a pending refresh for the selected file.
       _stopWatch();
       _follow();
     });
     final l10n = context.l10n;
+    if (_resolvingScope) {
+      return _FramePage(
+        title: _artifact.name,
+        metaIsPath: true,
+        meta: _where(),
+        actions: _actions,
+        child: const Center(child: _Spinner()),
+      );
+    }
     // Only Office files depend on the connection (can the Host convert?).
     final office = isOfficePath(_artifact.path);
     final convert = office && ref.watch(artifactFilesProvider).canConvertOffice;
@@ -528,8 +571,8 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
       Widget currentImage({bool zoomable = true}) => _gone
           ? _ImageViewerFrame.message(l10n.viewArtifactMissing)
           : _ImagePreview(
-              key: ValueKey((_index, artifact.path)),
-              sessionId: widget.sessionId,
+              key: ValueKey((_index, artifact.path, _effectiveSessionId)),
+              sessionId: _effectiveSessionId,
               artifact: artifact,
               revision: _revision,
               onOpen: _openElsewhere,
@@ -542,12 +585,12 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
         actions: [
           // Capture the selected file, including across an asynchronous save.
           GallerySaveButton(
-            key: ValueKey((_index, artifact.path)),
+            key: ValueKey((_index, artifact.path, _effectiveSessionId)),
             name: artifact.name,
             load: () async {
               final file = await ref
                   .read(artifactFilesProvider)
-                  .materialize(widget.sessionId, await _absolute(ref, widget.sessionId, artifact));
+                  .materialize(_effectiveSessionId, await _absolute(ref, _effectiveSessionId, artifact));
               return file.readAsBytes();
             },
           ),
@@ -588,7 +631,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     ];
     if (mode == PreviewMode.text || mode == PreviewMode.markdown || rendered && _source) {
       return _TextPreview(
-        sessionId: widget.sessionId,
+        sessionId: _effectiveSessionId,
         artifact: _artifact,
         markdown: mode == PreviewMode.markdown,
         revision: _revision,
@@ -608,8 +651,8 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     if (mode == PreviewMode.video && !_gone) {
       return _VideoPreview(
         // A new version of the file is a new video.
-        key: ValueKey((_artifact.path, _revision)),
-        sessionId: widget.sessionId,
+        key: ValueKey((_artifact.path, _revision, _effectiveSessionId)),
+        sessionId: _effectiveSessionId,
         artifact: _artifact,
         frame: frame,
         actions: [
@@ -627,36 +670,36 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     } else {
       body = switch (mode) {
         PreviewMode.web || PreviewMode.svg => _WebPreview(
-          key: ValueKey((mode, _artifact.path)),
-          sessionId: widget.sessionId,
+          key: ValueKey((mode, _artifact.path, _effectiveSessionId)),
+          sessionId: _effectiveSessionId,
           artifact: _artifact,
           svg: mode == PreviewMode.svg,
           revision: _revision,
           onOpen: _openElsewhere,
         ),
         PreviewMode.audio => _AudioPreview(
-          key: ValueKey(_artifact.path),
-          sessionId: widget.sessionId,
+          key: ValueKey((_artifact.path, _effectiveSessionId)),
+          sessionId: _effectiveSessionId,
           artifact: _artifact,
           revision: _revision,
           onOpen: _openElsewhere,
         ),
         PreviewMode.archive => _ZipPreview(
-          key: ValueKey(_artifact.path),
-          sessionId: widget.sessionId,
+          key: ValueKey((_artifact.path, _effectiveSessionId)),
+          sessionId: _effectiveSessionId,
           artifact: _artifact,
           revision: _revision,
           onOpen: _openElsewhere,
         ),
         PreviewMode.apk => _ApkPreview(
-          key: ValueKey(_artifact.path),
-          sessionId: widget.sessionId,
+          key: ValueKey((_artifact.path, _effectiveSessionId)),
+          sessionId: _effectiveSessionId,
           artifact: _artifact,
           onOpenElsewhere: _openElsewhere,
         ),
         PreviewMode.docx => _DocxPreview(
-          key: ValueKey(_artifact.path),
-          sessionId: widget.sessionId,
+          key: ValueKey((_artifact.path, _effectiveSessionId)),
+          sessionId: _effectiveSessionId,
           artifact: _artifact,
           revision: _revision,
           onOpen: _openElsewhere,
@@ -667,15 +710,15 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
           },
         ),
         PreviewMode.pdf || PreviewMode.office => _PdfPreview(
-          key: ValueKey(mode),
-          sessionId: widget.sessionId,
+          key: ValueKey((mode, _effectiveSessionId)),
+          sessionId: _effectiveSessionId,
           artifact: _artifact,
           office: mode == PreviewMode.office,
           revision: _revision,
           onOpen: _openElsewhere,
         ),
         PreviewMode.workbook || PreviewMode.table => _TablePreview(
-          sessionId: widget.sessionId,
+          sessionId: _effectiveSessionId,
           artifact: _artifact,
           workbook: mode == PreviewMode.workbook,
           revision: _revision,

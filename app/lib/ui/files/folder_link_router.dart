@@ -335,10 +335,20 @@ Future<String?> ensureSessionForExternalPath(WidgetRef ref, String filePath, {re
   final cut = normalized.lastIndexOf('/');
   if (cut <= 0) return null;
   final parentDir = normalized.substring(0, cut);
-  final workspace = await ref.read(workspacesProvider.notifier).add(parentDir);
-  if (workspace.sessionIds.isNotEmpty) return workspace.sessionIds.first;
-  final created = await client.createSession(cwd: workspace.path, workspaceId: workspace.workspaceId);
-  return created.sessionId.isNotEmpty ? created.sessionId : null;
+  try {
+    final workspace = await ref.read(workspacesProvider.notifier).add(parentDir);
+    if (workspace.sessionIds.isNotEmpty) return workspace.sessionIds.first;
+    final created = await client.createSession(cwd: workspace.path, workspaceId: workspace.workspaceId);
+    if (created.sessionId.isNotEmpty) return created.sessionId;
+  } catch (_) {
+    // Fall back to creating a standalone session scoped directly to parentDir.
+  }
+  try {
+    final created = await client.createSession(cwd: parentDir);
+    return created.sessionId.isNotEmpty ? created.sessionId : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 /// Presents actions for a path outside every registered workspace.
