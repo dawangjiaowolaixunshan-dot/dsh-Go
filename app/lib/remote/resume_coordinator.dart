@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../remote/link_status.dart';
+import '../remote/relay/network_route.dart';
 import '../state/chat_state.dart';
 import '../state/connection_epoch.dart';
 import '../state/connection_state.dart';
@@ -36,13 +37,14 @@ class AppResumeCoordinatorHost extends ConsumerStatefulWidget {
   const AppResumeCoordinatorHost({
     super.key,
     this.shortAwayThreshold = const Duration(seconds: 15),
-    this.shortResumeDelay = const Duration(milliseconds: 250),
-    this.shortProbeTimeout = const Duration(milliseconds: 2500),
-    this.longResumeDelay = const Duration(milliseconds: 400),
-    this.foregroundNetDebounce = const Duration(milliseconds: 800),
-    this.connectingGraceTimeout = const Duration(milliseconds: 2000),
-    this.dnsLookupTimeout = const Duration(milliseconds: 1500),
-    this.dnsRetryDelay = const Duration(milliseconds: 300),
+    this.shortResumeDelay = const Duration(milliseconds: 50),
+    this.shortProbeTimeout = const Duration(milliseconds: 2000),
+    this.longProbeTimeout = const Duration(milliseconds: 1200),
+    this.longResumeDelay = const Duration(milliseconds: 80),
+    this.foregroundNetDebounce = const Duration(milliseconds: 600),
+    this.connectingGraceTimeout = const Duration(milliseconds: 1500),
+    this.dnsLookupTimeout = const Duration(milliseconds: 1200),
+    this.dnsRetryDelay = const Duration(milliseconds: 200),
     this.lookupHost,
     this.connectivityStream,
   });
@@ -50,6 +52,7 @@ class AppResumeCoordinatorHost extends ConsumerStatefulWidget {
   final Duration shortAwayThreshold;
   final Duration shortResumeDelay;
   final Duration shortProbeTimeout;
+  final Duration longProbeTimeout;
   final Duration longResumeDelay;
   final Duration foregroundNetDebounce;
   final Duration connectingGraceTimeout;
@@ -168,19 +171,30 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
       unawaited(_handleShortResume(seq: seq, awayDuration: awayDuration));
     } else {
       final reason = networkChanged ? 'resume_network_changed' : 'long_resume';
-      unawaited(_handleLongResume(seq: seq, awayDuration: awayDuration, reason: reason));
+      unawaited(_handleLongResume(seq: seq, awayDuration: awayDuration, reason: reason, networkChanged: networkChanged));
     }
+  }
+
+  /// Use direct Relay fast-path only on cellular networks; on Wi-Fi / Ethernet
+  /// let LAN direct connect win in ~50ms instead of detouring through public relay.
+  bool _shouldPreferFastRelay() {
+    final last = _lastConnectivity;
+    if (last == null || last.isEmpty) return false;
+    return remoteNetworkRoute(last) == RemoteNetworkRoute.remote;
   }
 
   Future<void> _handleShortResume({required int seq, required Duration awayDuration}) async {
     debugPrint(
       '[dsh-resume] short resume (${awayDuration.inMilliseconds}ms away), waiting ${widget.shortResumeDelay.inMilliseconds}ms',
     );
-    // Happy-Eyeballs style non-blocking DNS prewarm so a 600ms probe fallback
-    // hits warm system DNS cache immediately on fast relay switchover.
     _prewarmRelayDns();
     await Future<void>.delayed(widget.shortResumeDelay);
-    await _probeOrHardReset(seq: seq, reason: 'short_resume');
+    await _probeOrHardReset(
+      seq: seq,
+      reason: 'short_resume',
+      probeTimeout: widget.shortProbeTimeout,
+      catchUpChat: awayDuration >= const Duration(seconds: 3),
+    );
   }
 
   void _prewarmRelayDns() {
@@ -194,30 +208,58 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
     required int seq,
     required Duration awayDuration,
     required String reason,
+    required bool networkChanged,
   }) async {
     debugPrint(
       '[dsh-resume] $reason (${awayDuration.inSeconds}s away), waiting ${widget.longResumeDelay.inMilliseconds}ms',
     );
+    // Start non-blocking DNS prewarm immediately instead of serializing DNS before probe.
+    _prewarmRelayDns();
     await Future<void>.delayed(widget.longResumeDelay);
     if (!mounted || seq != _resumeSeq) return;
-    await _recoverWithGate(seq: seq, reason: reason);
+    await _recoverWithGate(
+      seq: seq,
+      reason: reason,
+      waitDns: networkChanged,
+      probeTimeout: widget.longProbeTimeout,
+      catchUpChat: true,
+    );
   }
 
-  Future<void> _recoverWithGate({required int seq, required String reason}) async {
+  Future<void> _recoverWithGate({
+    required int seq,
+    required String reason,
+    bool waitDns = true,
+    Duration? probeTimeout,
+    bool catchUpChat = true,
+  }) async {
     if (!mounted || seq != _resumeSeq) return;
     if (ref.read(activeHostProvider).kind != HostKind.relay) return;
 
-    final relayHost = _resolveRelayHost();
-    if (relayHost != null && relayHost.isNotEmpty) {
-      await _waitForNetworkReady(relayHost, seq: seq);
+    if (waitDns) {
+      final relayHost = _resolveRelayHost();
+      if (relayHost != null && relayHost.isNotEmpty) {
+        await _waitForNetworkReady(relayHost, seq: seq);
+      }
     }
-    await _probeOrHardReset(seq: seq, reason: reason);
+    await _probeOrHardReset(
+      seq: seq,
+      reason: reason,
+      probeTimeout: probeTimeout ?? widget.longProbeTimeout,
+      catchUpChat: catchUpChat,
+    );
   }
 
-  Future<void> _probeOrHardReset({required int seq, required String reason}) async {
+  Future<void> _probeOrHardReset({
+    required int seq,
+    required String reason,
+    Duration? probeTimeout,
+    bool catchUpChat = false,
+  }) async {
     if (!mounted || seq != _resumeSeq) return;
     final host = ref.read(activeHostProvider);
     if (host.kind != HostKind.relay) return;
+    final fastRelay = _shouldPreferFastRelay();
 
     final connAsync = ref.read(activeConnectionProvider);
     final client = connAsync.value?.client;
@@ -226,8 +268,8 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
         link == null ||
         client.mux.state == DshConnectionState.closed ||
         link.status.phase == HostLinkPhase.failed) {
-      debugPrint('[dsh-resume] $reason: link/client dead or missing, triggering fast soft reboot');
-      hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: true);
+      debugPrint('[dsh-resume] $reason: link/client dead or missing, triggering soft reboot (fastRelay=$fastRelay)');
+      hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: fastRelay);
       return;
     }
 
@@ -239,42 +281,42 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
       if (!mounted || seq != _resumeSeq) return;
       if (ref.read(activeHostProvider) != host) return;
       if (!recovered) {
-        debugPrint('[dsh-resume] $reason: link stayed ${link.status.phase.name}, triggering fast soft reboot');
-        hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: true);
+        debugPrint('[dsh-resume] $reason: link stayed ${link.status.phase.name}, triggering soft reboot (fastRelay=$fastRelay)');
+        hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: fastRelay);
         return;
       }
     }
 
     final liveClient = ref.read(activeConnectionProvider).value?.client ?? link.currentClient;
     if (liveClient == null || liveClient.mux.state == DshConnectionState.closed) {
-      debugPrint('[dsh-resume] $reason: client closed before probe, triggering fast soft reboot');
-      hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: true);
+      debugPrint('[dsh-resume] $reason: client closed before probe, triggering soft reboot (fastRelay=$fastRelay)');
+      hardResetConnectionStack(ref, reason: '${reason}_not_connected', fastRelay: fastRelay);
       return;
     }
 
     try {
-      // Real business RPC probe with 600ms hard timeout instead of trusting local socket flags.
-      await liveClient.listSessions().timeout(widget.shortProbeTimeout);
+      final timeout = probeTimeout ?? widget.shortProbeTimeout;
+      await liveClient.listSessions().timeout(timeout);
       if (!mounted || seq != _resumeSeq) return;
       debugPrint('[dsh-resume] $reason: RPC probe succeeded, keeping live connection and catching up active chat');
       unawaited(ref.read(sessionsProvider.notifier).refresh().catchError((_) {}));
-      _catchUpActiveSession();
+      _catchUpActiveSession(forceOnLive: catchUpChat);
     } catch (e) {
       if (!mounted || seq != _resumeSeq) return;
-      debugPrint('[dsh-resume] $reason: RPC probe failed ($e), triggering fast soft reboot');
-      hardResetConnectionStack(ref, reason: '${reason}_rpc_dead', fastRelay: true);
+      debugPrint('[dsh-resume] $reason: RPC probe failed ($e), triggering soft reboot (fastRelay=$fastRelay)');
+      hardResetConnectionStack(ref, reason: '${reason}_rpc_dead', fastRelay: fastRelay);
     }
   }
 
-  /// Trigger an in-place delta catch-up (`resync`) ONLY when the active chat
-  /// actually lost its stream or control readiness — never force a redundant
-  /// resync on a healthy live connection (which flashes the sync banner).
-  void _catchUpActiveSession() {
+  /// Trigger an in-place delta catch-up (`resync`) when the chat lost its stream,
+  /// or after a verified live probe following >= 3s away so background messages
+  /// appear immediately without waiting for the next server push.
+  void _catchUpActiveSession({bool forceOnLive = false}) {
     try {
       final sid = ref.read(currentSessionProvider);
       if (sid == null || sid.isEmpty) return;
       final chat = ref.read(chatProvider(sid));
-      if ((chat.streamLost || !chat.controlReady) && !chat.resyncing) {
+      if ((forceOnLive || chat.streamLost || !chat.controlReady) && !chat.resyncing) {
         unawaited(ref.read(chatProvider(sid).notifier).resync().catchError((_) => false));
       }
     } catch (_) {
