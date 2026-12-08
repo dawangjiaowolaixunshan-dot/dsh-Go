@@ -90,6 +90,19 @@ class ArtifactFiles {
   // artifact cache directory so concurrent downloads never pair one version's
   // bytes with another version's marker.
   static final _publishTails = <String, Future<void>>{};
+  static final _resumableTails = <String, Future<void>>{};
+
+  static Future<T> _serializeResumable<T>(String dirPath, Future<T> Function() action) {
+    final run = (_resumableTails[dirPath] ?? Future<void>.value()).then((_) => action());
+    late final Future<void> tail;
+    void release() {
+      if (identical(_resumableTails[dirPath], tail)) _resumableTails.remove(dirPath);
+    }
+
+    tail = run.then<void>((_) => release(), onError: (Object _, StackTrace _) => release());
+    _resumableTails[dirPath] = tail;
+    return run;
+  }
 
   static Future<void> _serializePublish(String dirPath, Future<void> Function() action) {
     final run = (_publishTails[dirPath] ?? Future<void>.value()).then((_) => action());
@@ -271,68 +284,83 @@ class ArtifactFiles {
 
     // Resumable download path for large files (> 4 MiB, e.g. APKs & videos) so
     // a brief mobile/relay drop preserves already-downloaded bytes instead of
-    // restarting from 0%.
+    // restarting from 0%. Serialized per cache dir so concurrent preview + save
+    // never race on `.resume.part`.
     final useResumable = (stat.bytes ?? 0) > 4 * 1024 * 1024 && stat.version.isNotEmpty;
     if (useResumable) {
-      final resumePart = File('${dir.path}/.resume.part');
-      final resumeMarker = File('${dir.path}/.resume.version');
-      var startOffset = 0;
-      if (await resumePart.exists() && await resumeMarker.exists()) {
-        try {
-          final prevVersion = await resumeMarker.readAsString();
-          final existingLen = await resumePart.length();
-          if (prevVersion == stat.version && existingLen > 0 && existingLen < (stat.bytes ?? 0)) {
-            startOffset = existingLen;
-          } else {
-            await resumePart.delete().catchError((_) => resumePart);
+      return _serializeResumable(dir.path, () async {
+        if (await target.exists() && await marker.exists()) {
+          String? cachedVersion;
+          try {
+            cachedVersion = await marker.readAsString();
+          } on FileSystemException {
+            cachedVersion = null;
           }
-        } catch (_) {
-          startOffset = 0;
+          if (cachedVersion == stat.version) {
+            if (await target.length() > maxBytes) throw const ArtifactError('workspace-file/too-large');
+            return target;
+          }
         }
-      }
-      await resumeMarker.writeAsString(stat.version);
-      var received = startOffset;
-      final sink = await resumePart.open(mode: startOffset > 0 ? FileMode.append : FileMode.write);
-      try {
-        await client.readFile(
-          sessionId,
-          artifact.path,
-          maxBytes: maxBytes,
-          prefetch: prefetch,
-          startOffset: startOffset,
-          windowBytes: windowBytes,
-          onChunk: (chunk) async {
-            received += chunk.length;
-            if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
-            await sink.writeFrom(chunk);
-          },
-          onProgress: onProgress == null
-              ? null
-              : (got, total) => onProgress(total == null || total == 0 ? null : got / total),
-        );
-        await sink.flush();
-      } catch (e) {
-        // Only discard partial bytes if the file itself changed or exceeded limits;
-        // on transport drops keep `.resume.part` so the next tap continues seamlessly.
-        final code = switch (e) {
-          DshRemoteException(:final code) => code,
-          ArtifactError(:final code) => code,
-          _ => '',
-        };
-        if (code == 'workspace-file/changed' || code == 'workspace-file/too-large') {
-          await resumePart.delete().catchError((_) => resumePart);
+        final resumePart = File('${dir.path}/.resume.part');
+        final resumeMarker = File('${dir.path}/.resume.version');
+        var startOffset = 0;
+        if (await resumePart.exists() && await resumeMarker.exists()) {
+          try {
+            final prevVersion = await resumeMarker.readAsString();
+            final existingLen = await resumePart.length();
+            if (prevVersion == stat.version && existingLen > 0 && existingLen < (stat.bytes ?? 0)) {
+              startOffset = existingLen;
+            } else {
+              await resumePart.delete().catchError((_) => resumePart);
+            }
+          } catch (_) {
+            startOffset = 0;
+          }
+        }
+        await resumeMarker.writeAsString(stat.version);
+        var received = startOffset;
+        final sink = await resumePart.open(mode: startOffset > 0 ? FileMode.append : FileMode.write);
+        try {
+          await client.readFile(
+            sessionId,
+            artifact.path,
+            maxBytes: maxBytes,
+            prefetch: prefetch,
+            startOffset: startOffset,
+            windowBytes: windowBytes,
+            onChunk: (chunk) async {
+              received += chunk.length;
+              if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
+              await sink.writeFrom(chunk);
+            },
+            onProgress: onProgress == null
+                ? null
+                : (got, total) => onProgress(total == null || total == 0 ? null : got / total),
+          );
+          await sink.flush();
+        } catch (e) {
+          // Only discard partial bytes if the file itself changed or exceeded limits;
+          // on transport drops keep `.resume.part` so the next tap continues seamlessly.
+          final code = switch (e) {
+            DshRemoteException(:final code) => code,
+            ArtifactError(:final code) => code,
+            _ => '',
+          };
+          if (code == 'workspace-file/changed' || code == 'workspace-file/too-large') {
+            await resumePart.delete().catchError((_) => resumePart);
+            await resumeMarker.delete().catchError((_) => resumeMarker);
+          }
+          rethrow;
+        } finally {
+          await sink.close();
+        }
+        await _serializePublish(dir.path, () async {
+          await resumePart.rename(target.path);
+          await marker.writeAsString(stat.version);
           await resumeMarker.delete().catchError((_) => resumeMarker);
-        }
-        rethrow;
-      } finally {
-        await sink.close();
-      }
-      await _serializePublish(dir.path, () async {
-        await resumePart.rename(target.path);
-        await marker.writeAsString(stat.version);
-        await resumeMarker.delete().catchError((_) => resumeMarker);
+        });
+        return target;
       });
-      return target;
     }
 
     // A thumbnail and its preview can download together. Each owns its

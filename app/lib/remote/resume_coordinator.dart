@@ -87,9 +87,18 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
       onResume: _onResume,
     );
     try {
-      final stream = widget.connectivityStream ??
-          (Platform.environment.containsKey('FLUTTER_TEST') ? null : Connectivity().onConnectivityChanged);
+      final isTest = Platform.environment.containsKey('FLUTTER_TEST');
+      final stream = widget.connectivityStream ?? (isTest ? null : Connectivity().onConnectivityChanged);
       _connectivitySub = stream?.listen(_onConnectivityChanged, onError: (_) {});
+      if (widget.connectivityStream == null && !isTest) {
+        unawaited(
+          Connectivity().checkConnectivity().then((initial) {
+            if (mounted && _lastConnectivity == null && initial.isNotEmpty) {
+              _lastConnectivity = initial;
+            }
+          }).catchError((_) {}),
+        );
+      }
     } catch (_) {
       // Tests or desktop platforms without Connectivity plugin.
     }
