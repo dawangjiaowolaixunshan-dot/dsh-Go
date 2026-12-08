@@ -1542,7 +1542,7 @@ class RemoteAccount {
           reason = error.timedOut
               ? RemoteNetworkFallbackReason.directTimeout
               : RemoteNetworkFallbackReason.directFailed;
-          _directCooldown[hostId] = DateTime.now().add(const Duration(minutes: 10));
+          _directCooldown[hostId] = DateTime.now().add(const Duration(minutes: 2));
           _notifyFallback(reason);
         }
       }
@@ -1578,7 +1578,7 @@ class RemoteAccount {
           } else {
             reason = error.timedOut ? RemoteNetworkFallbackReason.turnTimeout : RemoteNetworkFallbackReason.turnFailed;
           }
-          _turnCooldown[hostId] = DateTime.now().add(const Duration(minutes: 10));
+          _turnCooldown[hostId] = DateTime.now().add(const Duration(minutes: 2));
           // Missing credentials should not duplicate the direct-stage reason.
           if (!error.turnUnavailable || !directFailed) {
             _notifyFallback(reason);

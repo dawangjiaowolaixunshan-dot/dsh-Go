@@ -115,13 +115,16 @@ extension DshFilesApi on DshClient {
       await onChunk(chunk);
     }
 
-    // Fast path for LAN / direct HTTP connections on large files (> 2 MiB):
-    // download raw binary via `GET /api/file` directly, avoiding hundreds of
-    // Base64-inflated JSON-RPC round trips. Fall back to paged RPC on any error.
+    // Fast path for LAN / direct HTTP connections on medium-large files (2~24 MiB):
+    // download raw binary via `GET /api/file` directly, avoiding Base64 RPC overhead.
+    // Files > 24 MiB stay on 2 MiB x 6-way streaming windows so memory stays bounded
+    // (~12 MiB peak) and the UI progress bar updates smoothly without OOM risk.
+    const maxWholeHttpBytes = 24 * 1024 * 1024;
     final directCarrier = this.carrier;
     if (directCarrier is DshHttpCarrier &&
         total != null &&
         total > fileWindowBytes &&
+        total <= maxWholeHttpBytes &&
         stat.absolutePath.isNotEmpty) {
       try {
         final bytes = await _readWhole(directCarrier, stat.absolutePath, path, maxBytes);

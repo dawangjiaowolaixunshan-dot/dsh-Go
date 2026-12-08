@@ -206,22 +206,41 @@ Future<void> runArtifactAction(
       return;
     }
     final files = ref.read(artifactFilesProvider);
-    switch (action) {
-      case ArtifactAction.open:
-        await files.open(sessionId, target);
-      case ArtifactAction.openWith:
-        await files.open(sessionId, target, chooser: true);
-      case ArtifactAction.share:
-        if (context.mounted) await shareArtifact(context, sessionId: sessionId, artifact: target);
-      case ArtifactAction.save:
-        final where = await files.saveToDownloads(sessionId, target);
-        messenger?.showBriefNotice(
-          savedInChosenPlace(where)
-              ? l10n.harmonySaved
-              : l10n.viewArtifactSaved(where.replaceFirst(RegExp(r'^Download/'), l10n.viewDownloadFolder)),
-        );
-      case ArtifactAction.preview || ArtifactAction.copyPath:
-        break;
+    Future<void> runWithSession(String sid) async {
+      switch (action) {
+        case ArtifactAction.open:
+          await files.open(sid, target);
+        case ArtifactAction.openWith:
+          await files.open(sid, target, chooser: true);
+        case ArtifactAction.share:
+          if (context.mounted) await shareArtifact(context, sessionId: sid, artifact: target);
+        case ArtifactAction.save:
+          final where = await files.saveToDownloads(sid, target);
+          messenger?.showBriefNotice(
+            savedInChosenPlace(where)
+                ? l10n.harmonySaved
+                : l10n.viewArtifactSaved(where.replaceFirst(RegExp(r'^Download/'), l10n.viewDownloadFolder)),
+          );
+        case ArtifactAction.preview || ArtifactAction.copyPath:
+          break;
+      }
+    }
+    try {
+      await runWithSession(sessionId);
+    } catch (firstErr) {
+      final code = switch (firstErr) {
+        DshRemoteException(:final code) => code,
+        ArtifactError(:final code) => code,
+        _ => '',
+      };
+      final isOutside = code == 'workspace-file/outside-workspace' ||
+          code == 'WORKSPACE_PATH_DENIED' ||
+          firstErr.toString().contains('outside-workspace') ||
+          firstErr.toString().contains('WORKSPACE_PATH_DENIED');
+      if (!isOutside) rethrow;
+      final fallbackSid = await ensureSessionForExternalPath(ref, target.path, currentSessionId: sessionId);
+      if (fallbackSid == null || fallbackSid.isEmpty) rethrow;
+      await runWithSession(fallbackSid);
     }
   } catch (e) {
     if (action == ArtifactAction.save && saveWindowDismissed(e)) return;
