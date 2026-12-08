@@ -273,7 +273,7 @@ class ArtifactFiles {
     try {
       final sink = await part.open(mode: FileMode.write);
       try {
-        final prefetch = (stat.bytes ?? 0) > fileWindowBytes ? 4 : 1;
+        final prefetch = (stat.bytes ?? 0) > fileWindowBytes ? 6 : 1;
         await client.readFile(
           sessionId,
           artifact.path,

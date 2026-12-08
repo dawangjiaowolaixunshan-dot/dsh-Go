@@ -49,7 +49,7 @@ class DshFileStat {
 }
 
 /// Byte window size for paged reads (the Host caps one window at 2 MiB).
-const int fileWindowBytes = 1024 * 1024;
+const int fileWindowBytes = 2 * 1024 * 1024;
 
 extension DshFilesApi on DshClient {
   /// `workspaceFiles/stat`: [path] absolute or relative to the Session's
@@ -113,6 +113,24 @@ extension DshFilesApi on DshClient {
     Future<void> sink(Uint8List chunk) async {
       delivered += chunk.length;
       await onChunk(chunk);
+    }
+
+    // Fast path for LAN / direct HTTP connections on large files (> 2 MiB):
+    // download raw binary via `GET /api/file` directly, avoiding hundreds of
+    // Base64-inflated JSON-RPC round trips. Fall back to paged RPC on any error.
+    final directCarrier = this.carrier;
+    if (directCarrier is DshHttpCarrier &&
+        total != null &&
+        total > fileWindowBytes &&
+        stat.absolutePath.isNotEmpty) {
+      try {
+        final bytes = await _readWhole(directCarrier, stat.absolutePath, path, maxBytes);
+        await onChunk(bytes);
+        onProgress?.call(bytes.length, total);
+        return bytes.length;
+      } catch (_) {
+        // Fall through to paged RPC readBytes below.
+      }
     }
 
     try {

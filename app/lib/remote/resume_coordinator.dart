@@ -36,13 +36,13 @@ class AppResumeCoordinatorHost extends ConsumerStatefulWidget {
   const AppResumeCoordinatorHost({
     super.key,
     this.shortAwayThreshold = const Duration(seconds: 15),
-    this.shortResumeDelay = const Duration(milliseconds: 80),
-    this.shortProbeTimeout = const Duration(milliseconds: 600),
-    this.longResumeDelay = const Duration(milliseconds: 150),
-    this.foregroundNetDebounce = const Duration(milliseconds: 500),
-    this.connectingGraceTimeout = const Duration(milliseconds: 750),
-    this.dnsLookupTimeout = const Duration(milliseconds: 700),
-    this.dnsRetryDelay = const Duration(milliseconds: 120),
+    this.shortResumeDelay = const Duration(milliseconds: 250),
+    this.shortProbeTimeout = const Duration(milliseconds: 2500),
+    this.longResumeDelay = const Duration(milliseconds: 400),
+    this.foregroundNetDebounce = const Duration(milliseconds: 800),
+    this.connectingGraceTimeout = const Duration(milliseconds: 2000),
+    this.dnsLookupTimeout = const Duration(milliseconds: 1500),
+    this.dnsRetryDelay = const Duration(milliseconds: 300),
     this.lookupHost,
     this.connectivityStream,
   });
@@ -266,15 +266,15 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
     }
   }
 
-  /// Trigger an in-place delta catch-up (`resync`) for the currently visible chat
-  /// so background-delivered frames (e.g. `acp-report`) appear immediately without
-  /// unmounting the transcript or losing scroll position.
+  /// Trigger an in-place delta catch-up (`resync`) ONLY when the active chat
+  /// actually lost its stream or control readiness — never force a redundant
+  /// resync on a healthy live connection (which flashes the sync banner).
   void _catchUpActiveSession() {
     try {
       final sid = ref.read(currentSessionProvider);
       if (sid == null || sid.isEmpty) return;
       final chat = ref.read(chatProvider(sid));
-      if (!chat.resyncing) {
+      if ((chat.streamLost || !chat.controlReady) && !chat.resyncing) {
         unawaited(ref.read(chatProvider(sid).notifier).resync().catchError((_) => false));
       }
     } catch (_) {
