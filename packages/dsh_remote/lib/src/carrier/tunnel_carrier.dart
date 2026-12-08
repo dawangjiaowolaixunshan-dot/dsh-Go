@@ -33,6 +33,7 @@ const Set<String> harnessRemoteAllowlist = {
   'credentials/set',
   'credentials/unset',
   'directoryPicker/list',
+  'directoryPicker/createDirectory',
   DsBotRpcTransport.callEndpoint,
   DsBotRpcTransport.feedEndpoint,
   'fileReferences/list',

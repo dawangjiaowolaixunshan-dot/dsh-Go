@@ -14,6 +14,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../links/app_links.dart';
 import '../../pets/overlay_channel.dart' show petOverlayChannelProvider;
 import '../../pets/pet_overlay_bridge.dart';
+import '../../remote/resume_coordinator.dart';
 import '../../state/adaptive_layout_state.dart';
 import '../../state/android_features.dart';
 import '../../state/drawer_view_state.dart' show drawerSelectionProvider;
@@ -353,6 +354,8 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
                     children: [
                       // Notifications: routes taps, raises the in-app banner (draws nothing here).
                       ChatAlertHost(onReveal: _revealChat),
+                      // Foreground resume & network-switch soft cold reboot for Relay hosts (draws nothing here).
+                      const AppResumeCoordinatorHost(),
                       // Background running cut off by the phone, or on HarmonyOS suspended with the app:
                       // one line under the header (draws nothing here).
                       if (ref.watch(androidSystemFeaturesProvider))

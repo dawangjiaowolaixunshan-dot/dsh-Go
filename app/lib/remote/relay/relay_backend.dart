@@ -230,7 +230,7 @@ class RelayHostLink implements HostLink, NetworkInspectableHostLink {
   }) : _backoff = backoff ?? Backoff(),
        _suppressAutoKick = suppressAutoKick {
     _kickSub = kicks?.listen((_) {
-      if (_suppressAutoKick?.call() ?? false) return;
+      if ((_suppressAutoKick?.call() ?? false) && _status.phase == HostLinkPhase.connected) return;
       kick();
     });
   }

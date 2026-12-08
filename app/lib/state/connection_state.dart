@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../l10n/l10n.dart';
 import '../remote/link_status.dart';
 import '../remote/network_watch.dart';
+import '../remote/resume_coordinator.dart';
 import '../remote/relay/relay_backend.dart';
 import '../remote/ssh/ssh_link.dart';
 import '../remote/ssh/ssh_transport.dart';
@@ -15,6 +16,7 @@ import '../runtime/container_paths.dart';
 import 'workspaces_state.dart';
 import '../runtime/runtime_state.dart';
 import '../usage/usage_stats.dart';
+import 'connection_epoch.dart';
 import 'hosts_state.dart';
 import 'permission_default_repair.dart';
 import 'provider_backend.dart';
@@ -202,6 +204,7 @@ final sshLinkFactoryProvider = Provider<SshLinkFactory>(
 /// The live link to a remote host; null for 本机 or an unknown host. Kept while
 /// something watches it (the active connection, a status row); closed after.
 final hostLinkProvider = Provider.autoDispose.family<HostLink?, HostRef>((ref, host) {
+  ref.watch(connectionEpochProvider);
   switch (host.kind) {
     case HostKind.local:
       return null;
@@ -234,6 +237,7 @@ final hostLinkProvider = Provider.autoDispose.family<HostLink?, HostRef>((ref, h
           return null;
         },
         kicks: ref.read(networkKicksProvider),
+        suppressAutoKick: () => ref.mounted && ref.read(resumeCoordinatorActiveProvider),
       );
       _observeRemoteLink(ref, link, host.kind);
       final statuses = link.statuses.listen((status) {
@@ -316,6 +320,13 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
   Future<HostConnection?> build() async {
     final link = ref.watch(hostLinkProvider(host));
     if (link == null) return null;
+    if (state.hasValue) {
+      final prevClient = state.value?.client;
+      if (prevClient != null &&
+          (!identical(prevClient, link.currentClient) || prevClient.mux.state == DshConnectionState.closed)) {
+        state = const AsyncLoading();
+      }
+    }
     var name = ref.read(hostNameProvider(host));
 
     HostConnection wrap(DshClient client) => HostConnection(
@@ -364,7 +375,14 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
   }
 
   /// Gives up any backoff and connects again now.
+  ///
+  /// For relay hosts, triggers an epoch-isolated soft cold reboot over fast
+  /// Relay so stale HTTP pools / half-open sockets are discarded immediately.
   void retry() {
+    if (host.kind == HostKind.relay) {
+      hardResetConnectionStackRef(ref, reason: 'manual_retry', fastRelay: true);
+      return;
+    }
     if (host.kind == HostKind.ssh && !ref.read(hostsProvider).loaded) {
       // Loading the config makes the current observer build the matching link.
       unawaited(ref.read(hostsProvider.notifier).ready);
@@ -373,9 +391,10 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
     final link = ref.read(hostLinkProvider(host));
     if (link == null) return;
     final phase = link.status.phase;
-    // A link still retrying on its own just skips its wait.
-    if (phase != HostLinkPhase.reconnecting && (phase == HostLinkPhase.failed || state.hasError)) {
-      ref.invalidateSelf();
+    // If stuck in a stalled initial connect or failed state, rebuild a fresh link.
+    if (phase == HostLinkPhase.connecting ||
+        (phase != HostLinkPhase.reconnecting && (phase == HostLinkPhase.failed || state.hasError))) {
+      ref.invalidate(hostLinkProvider(host));
     } else {
       link.retry();
     }
@@ -590,11 +609,19 @@ final connectionDiagnosticsProvider = Provider((ref) {
 /// [HostConnection] once ready.
 final activeConnectionProvider = Provider<AsyncValue<HostConnection?>>((ref) {
   final host = ref.watch(activeHostProvider);
-  final connection = _connectionForHost(ref, host);
+  final connection = _sanitizeStaleConnection(_connectionForHost(ref, host));
   ref.read(connectionDiagnosticsProvider)._observe(ref, host, connection);
-  // Rebuilds can retain the previous value after its client has been disposed.
   return connection;
 });
+
+AsyncValue<HostConnection?> _sanitizeStaleConnection(AsyncValue<HostConnection?> connection) {
+  final staleClient = connection.value?.client;
+  if (staleClient != null && staleClient.mux.state == DshConnectionState.closed) {
+    if (connection.isLoading) return const AsyncLoading();
+    if (connection.hasError) return AsyncError(connection.error!, connection.stackTrace!);
+  }
+  return connection;
+}
 
 AsyncValue<HostConnection?> _connectionForHost(Ref ref, HostRef host) {
   switch (host.kind) {
