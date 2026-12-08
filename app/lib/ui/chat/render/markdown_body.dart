@@ -3,6 +3,7 @@
 // See THIRD_PARTY_NOTICES.md.
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dsh_client/dsh_client.dart' show DshRemoteException;
 import 'package:flutter/material.dart';
@@ -20,7 +21,7 @@ import '../../common/streaming_cursor.dart';
 import '../../theme/app_icons.dart';
 import '../../plugins/native/native_taps.dart' show openConfirmedLink;
 import '../../theme/theme.dart';
-import '../artifact_preview.dart';
+import '../../files/folder_link_router.dart' show openWorkspaceLinkPath;
 import '../dsh_ui/dsh_ui.dart';
 import 'code_block.dart';
 import 'markdown_blocks.dart';
@@ -105,9 +106,6 @@ class MarkdownBody extends StatefulWidget {
 
   /// 助手回复正文:当主题包声明启用阅读字体/行高时应用阅读排版。
   final bool replyTypography;
-
-  /// 表格单列最宽多少;更长的单元格在列内换行,而不是把整表拉得很长。
-  static const _maxColumnWidth = 260.0;
 
   /// A reply this long, or one that streams, is drawn in blocks of about this
   /// many characters, one GptMarkdown each behind its own repaint boundary
@@ -258,9 +256,10 @@ class MarkdownBody extends StatefulWidget {
           // 三档底色的差别只在这两个填充(设置 → 界面 → 表格底色)。
           headerBackground: tableFills.header,
           rowStripeColor: tableFills.stripe,
-          cellPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          columnWidth: const _CappedIntrinsicColumnWidth(_maxColumnWidth),
-          overflow: TableOverflow.scroll,
+  /// 表格:细线网格、方角、表头加粗; 2-3 列使用 _WrapTableColumnWidth 自适应折行，
+  /// 4 列及以上由 [_WideTableBlockSyntax] 默认转逐行卡片并支持一键切回横表。
+          cellPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+          overflow: TableOverflow.wrap,
         ),
       ),
     );
@@ -319,19 +318,14 @@ class MarkdownBody extends StatefulWidget {
   }
 
   static void _preview(BuildContext context, String sessionId, String path) {
+    final scope = MarkdownImageScope.maybeOf(context);
     unawaited(
-      openPreview(
+      openWorkspaceLinkPath(
         context,
-        ArtifactPreviewPage(
-          sessionId: sessionId,
-          artifact: Artifact(
-            path: path,
-            origin: ArtifactOrigin.linked,
-            turn: MarkdownImageScope.maybeOf(context)?.turn ?? 0,
-            snapshotImage:
-                MarkdownImageScope.maybeOf(context)?.turn != null && artifactKindOf(path) == ArtifactKind.image,
-          ),
-        ),
+        sessionId: sessionId,
+        path: path,
+        turn: scope?.turn ?? 0,
+        allowSnapshotImage: scope?.turn != null,
       ),
     );
   }
@@ -550,6 +544,18 @@ class MarkdownBody extends StatefulWidget {
     );
   }
 
+  /// 4 列及以上宽表默认转逐行卡片（可一键切回横表），2–3 列走上游原生折行表格以完整保留富文本与流式光标。
+  static final List<MarkdownBlockComponent> _tableBlockComponents = [
+    MarkdownBlockComponent(
+      syntax: const _WideTableBlockSyntax(),
+      builder: (context, node, config) => _ResponsiveMarkdownTable(
+        rawTable: node.body,
+        style: config.style ?? const TextStyle(),
+        config: config,
+      ),
+    ),
+  ];
+
   /// 标题是读屏里能逐个跳转的 header 节点。
   static Widget _headingBuilder(BuildContext context, int level, Widget content, HeadingStyle style) {
     final theme = GptMarkdownTheme.of(context);
@@ -731,6 +737,7 @@ class _MarkdownBodyState extends State<MarkdownBody> {
       inlineCodeBuilder: MarkdownBody._inlineCodeBuilder,
       checkboxBuilder: MarkdownBody._checkboxBuilder,
       headingBuilder: MarkdownBody._headingBuilder,
+      blockComponents: MarkdownBody._tableBlockComponents,
       inlineLatexBuilder: MarkdownMath.inline,
       blockLatexBuilder: MarkdownMath.block,
       imageBuilder: markdownImageBuilder,
@@ -840,31 +847,6 @@ class _MarkdownBodyState extends State<MarkdownBody> {
       child: MarkdownGalleryScope(child: markdown),
     );
   }
-}
-
-/// Content-sized like an intrinsic column, bounded by the chat's width limit.
-class _CappedIntrinsicColumnWidth extends TableColumnWidth {
-  const _CappedIntrinsicColumnWidth(this.limit);
-
-  final double limit;
-
-  double _widest(Iterable<RenderBox> cells, double Function(RenderBox) measure) {
-    var widest = 0.0;
-    for (final cell in cells) {
-      final width = measure(cell);
-      if (width >= limit) return limit;
-      if (width > widest) widest = width;
-    }
-    return widest;
-  }
-
-  @override
-  double minIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
-      _widest(cells, (cell) => cell.getMinIntrinsicWidth(double.infinity));
-
-  @override
-  double maxIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
-      _widest(cells, (cell) => cell.getMaxIntrinsicWidth(double.infinity));
 }
 
 /// A reply heading in the pack's heading style. A widget of its own, so it
@@ -977,4 +959,329 @@ class _RevealStreaming extends InheritedWidget {
 
   @override
   bool updateShouldNotify(_RevealStreaming oldWidget) => streaming != oldWidget.streaming;
+}
+
+/// 仅匹配 4 列及以上的 Markdown 表格块；2–3 列返回 null 交由上游原生表格渲染。
+class _WideTableBlockSyntax extends MarkdownBlockSyntax {
+  const _WideTableBlockSyntax();
+
+  @override
+  String get type => 'dsh-wide-table';
+
+  @override
+  String get prefix => '|';
+
+  static final _sepCell = RegExp(r'^\s*:?-{1,}:?\s*$');
+
+  static List<String> _splitRow(String line) {
+    var trimmed = line.trim();
+    if (trimmed.startsWith('|')) trimmed = trimmed.substring(1);
+    if (trimmed.endsWith('|')) trimmed = trimmed.substring(0, trimmed.length - 1);
+    return trimmed.split('|');
+  }
+
+  static bool _isSeparator(List<String> cells) =>
+      cells.isNotEmpty && cells.every((c) => _sepCell.hasMatch(c));
+
+  @override
+  MarkdownBlockMatch? parse(List<String> lines, int startLine) {
+    if (startLine + 1 >= lines.length) return null;
+    final headerLine = lines[startLine].trim();
+    final sepLine = lines[startLine + 1].trim();
+    if (!headerLine.contains('|') || !sepLine.contains('|')) return null;
+    final sepCells = _splitRow(sepLine);
+    if (!_isSeparator(sepCells)) return null;
+    final headerCells = _splitRow(headerLine);
+    final cols = math.max(headerCells.length, sepCells.length);
+    if (cols < 4) return null;
+    var end = startLine + 2;
+    while (end < lines.length) {
+      final line = lines[end].trim();
+      if (line.isEmpty || !line.contains('|')) break;
+      end++;
+    }
+    return MarkdownBlockMatch(
+      node: MdCustomBlock(
+        type: type,
+        body: lines.sublist(startLine, end).join('\n'),
+        closed: true,
+      ),
+      endLine: end,
+    );
+  }
+}
+
+/// 响应式零横滑表格：4 列及以上默认转逐行卡片并支持一键切回横表（cell 走 GptMarkdown 保留富文本与光标）。
+class _ResponsiveMarkdownTable extends StatefulWidget {
+  const _ResponsiveMarkdownTable({
+    required this.rawTable,
+    required this.style,
+    required this.config,
+  });
+
+  final String rawTable;
+  final TextStyle style;
+  final GptMarkdownConfig config;
+
+  @override
+  State<_ResponsiveMarkdownTable> createState() => _ResponsiveMarkdownTableState();
+}
+
+class _ResponsiveMarkdownTableState extends State<_ResponsiveMarkdownTable> {
+  bool? _preferCards;
+
+  static TextAlign _alignOf(String sep) {
+    final s = sep.trim();
+    final left = s.startsWith(':');
+    final right = s.endsWith(':');
+    if (left && right) return TextAlign.center;
+    if (right) return TextAlign.right;
+    return TextAlign.start;
+  }
+
+  late List<CustomTableRow> _rows = _parseRows(widget.rawTable);
+
+  @override
+  void didUpdateWidget(_ResponsiveMarkdownTable oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.rawTable != widget.rawTable) {
+      _rows = _parseRows(widget.rawTable);
+    }
+  }
+
+  static List<CustomTableRow> _parseRows(String raw) {
+    final lines = raw.split('\n').where((l) => l.trim().isNotEmpty).toList();
+    if (lines.length < 2) return const [];
+    final sepCells = _WideTableBlockSyntax._splitRow(lines[1]);
+    final headerCells = _WideTableBlockSyntax._splitRow(lines[0]);
+    var cols = math.max(headerCells.length, sepCells.length);
+    final bodyCells = <List<String>>[];
+    for (var i = 2; i < lines.length; i++) {
+      final cells = _WideTableBlockSyntax._splitRow(lines[i]);
+      if (cells.length > cols) cols = cells.length;
+      bodyCells.add(cells);
+    }
+    final aligns = List<TextAlign>.generate(
+      cols,
+      (i) => i < sepCells.length ? _alignOf(sepCells[i]) : TextAlign.start,
+    );
+    CustomTableRow toRow(List<String> cells, {required bool isHeader}) => CustomTableRow(
+      isHeader: isHeader,
+      fields: List<CustomTableField>.generate(
+        cols,
+        (i) => CustomTableField(
+          data: i < cells.length ? cells[i].trim() : '',
+          alignment: aligns[i],
+        ),
+      ),
+    );
+    return [
+      toRow(headerCells, isHeader: true),
+      for (final cells in bodyCells) toRow(cells, isHeader: false),
+    ];
+  }
+
+  int get _colCount {
+    var cols = 0;
+    for (final row in _rows) {
+      if (row.fields.length > cols) cols = row.fields.length;
+    }
+    return cols;
+  }
+
+  Map<int, TableColumnWidth> _smartColumnWidths(int cols) {
+    final weights = List<double>.filled(cols, 1.0);
+    for (var c = 0; c < cols; c++) {
+      var total = 0;
+      var count = 0;
+      for (final row in _rows) {
+        if (c >= row.fields.length) continue;
+        final text = row.fields[c].data.replaceAll(RegExp(r'[*`_\[\]()]'), '').trim();
+        if (text.isEmpty) continue;
+        total += text.length;
+        count++;
+      }
+      final avg = count == 0 ? 4.0 : total / count;
+      weights[c] = (avg / 8.0).clamp(0.75, 2.6);
+    }
+    return {for (var c = 0; c < cols; c++) c: FlexColumnWidth(weights[c])};
+  }
+
+  Widget _cellWidget(BuildContext context, String raw, {bool bold = false, TextAlign align = TextAlign.start}) {
+    final text = raw.trim();
+    if (text.isEmpty) return const SizedBox.shrink();
+    final cellStyle = bold
+        ? widget.style.copyWith(fontWeight: FontWeight.w600, fontSize: (widget.style.fontSize ?? 15) * 0.92)
+        : widget.style.copyWith(fontSize: (widget.style.fontSize ?? 15) * 0.92);
+    final cellConfig = widget.config.copyWith(
+      style: cellStyle,
+      textAlign: align,
+    );
+    final spans = PlusparseRenderer.render(context, text, cellConfig, inlineOnly: true);
+    return Text.rich(
+      TextSpan(children: spans, style: cellStyle),
+      textAlign: align,
+      textDirection: widget.config.textDirection,
+    );
+  }
+
+  Widget _buildWrapTable(BuildContext context, int cols) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final tableStyle = GptMarkdownTheme.of(context).styleSheet.table;
+    final borderColor = tableStyle?.borderColor ??
+        colors.onSurface.withValues(alpha: theme.brightness == Brightness.dark ? 0.18 : 0.14);
+    final headerBg = tableStyle?.headerBackground ?? colors.surfaceContainerHighest.withValues(alpha: 0.65);
+    final stripeBg = tableStyle?.rowStripeColor;
+    final cellPadding = tableStyle?.cellPadding ?? const EdgeInsets.symmetric(horizontal: 8, vertical: 7);
+
+    var dataIdx = 0;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(AppShape.sm),
+      child: Table(
+        textDirection: widget.config.textDirection,
+        columnWidths: _smartColumnWidths(cols),
+        defaultVerticalAlignment: TableCellVerticalAlignment.top,
+        border: TableBorder.all(color: borderColor, width: tableStyle?.borderWidth ?? 0.5),
+        children: [
+          for (final row in _rows)
+            TableRow(
+              decoration: row.isHeader
+                  ? BoxDecoration(color: headerBg)
+                  : (stripeBg != null && (dataIdx++).isOdd)
+                      ? BoxDecoration(color: stripeBg)
+                      : null,
+              children: [
+                for (var c = 0; c < cols; c++)
+                  Padding(
+                    padding: cellPadding,
+                    child: c < row.fields.length
+                        ? _cellWidget(
+                            context,
+                            row.fields[c].data,
+                            bold: row.isHeader,
+                            align: row.fields[c].alignment,
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCardList(BuildContext context, int cols) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final borderColor = colors.onSurface.withValues(alpha: theme.brightness == Brightness.dark ? 0.16 : 0.12);
+    final cardBg = colors.surfaceContainerLow.withValues(alpha: theme.brightness == Brightness.dark ? 0.55 : 0.7);
+
+    final headerRow = _rows.isNotEmpty && _rows.first.isHeader ? _rows.first : null;
+    final dataRows = headerRow != null ? _rows.skip(1).toList() : _rows;
+    final headers = List<String>.generate(cols, (i) {
+      if (headerRow != null && i < headerRow.fields.length) {
+        final raw = headerRow.fields[i].data.replaceAll(RegExp(r'[*`_]'), '').trim();
+        if (raw.isNotEmpty) return raw;
+      }
+      return '列 ${i + 1}';
+    });
+
+    if (dataRows.isEmpty) return _buildWrapTable(context, cols);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 8,
+      children: [
+        for (final row in dataRows)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: cardBg,
+              borderRadius: BorderRadius.circular(AppShape.sm),
+              border: Border.all(color: borderColor, width: 0.7),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 6,
+              children: [
+                if (row.fields.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    decoration: BoxDecoration(
+                      border: Border(bottom: BorderSide(color: borderColor, width: 0.5)),
+                    ),
+                    child: _cellWidget(context, row.fields[0].data, bold: true),
+                  ),
+                for (var c = 1; c < row.fields.length; c++)
+                  if (row.fields[c].data.trim().isNotEmpty)
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 84,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 1, right: 8),
+                            child: Text(
+                              headers[c],
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: colors.onSurfaceVariant,
+                                fontWeight: FontWeight.w500,
+                                height: 1.45,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Expanded(child: _cellWidget(context, row.fields[c].data)),
+                      ],
+                    ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cols = _colCount;
+    if (cols == 0 || _rows.isEmpty) return const SizedBox.shrink();
+
+    final isWide = cols >= 4;
+    final showCards = isWide ? (_preferCards ?? true) : false;
+
+    if (!isWide) return _buildWrapTable(context, cols);
+
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 6,
+      children: [
+        Align(
+          alignment: Alignment.centerRight,
+          child: InkWell(
+            onTap: () => setState(() => _preferCards = !showCards),
+            borderRadius: BorderRadius.circular(999),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerHighest.withValues(alpha: 0.7),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: colors.outlineVariant.withValues(alpha: 0.5), width: 0.6),
+              ),
+              child: Text(
+                showCards ? '切回横表' : '卡片视图',
+                style: theme.textTheme.labelSmall?.copyWith(color: colors.onSurfaceVariant),
+              ),
+            ),
+          ),
+        ),
+        if (showCards) _buildCardList(context, cols) else _buildWrapTable(context, cols),
+      ],
+    );
+  }
 }

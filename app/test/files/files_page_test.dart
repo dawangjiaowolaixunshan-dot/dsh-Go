@@ -33,7 +33,8 @@ Future<MemoryWorkspace> _pump(WidgetTester tester, {MemoryWorkspace? workspace, 
   return ws;
 }
 
-double _y(WidgetTester tester, String text) => tester.getTopLeft(find.text(text)).dy;
+double _y(WidgetTester tester, String text) =>
+    tester.getTopLeft(find.descendant(of: find.byType(WorkspaceEntryRow), matching: find.text(text))).dy;
 
 /// Clipboard writes.
 List<String> _clipboard(WidgetTester tester) {

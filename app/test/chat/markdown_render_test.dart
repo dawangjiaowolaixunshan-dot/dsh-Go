@@ -326,8 +326,9 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('a wide table scrolls sideways, also at the largest text size', (tester) async {
+    testWidgets('a wide 4+ column table defaults to cards and toggles back to wrapped table', (tester) async {
       for (final scale in [1.0, 1.3]) {
+        await tester.pumpWidget(const SizedBox.shrink());
         await tester.pumpWidget(
           testApp(
             MediaQuery(
@@ -338,16 +339,15 @@ void main() {
         );
         await tester.pump();
         expect(tester.takeException(), isNull);
-        final table = find.byType(Table);
-        expect(table, findsOneWidget);
-        expect(
-          find.ancestor(
-            of: table,
-            matching: find.byWidgetPredicate((w) => w is SingleChildScrollView && w.scrollDirection == Axis.horizontal),
-          ),
-          findsOneWidget,
-        );
-        // Inline Markdown inside cells renders as such.
+        expect(find.text('切回横表'), findsOneWidget);
+        expect(find.byType(Table), findsNothing);
+        // Inline Markdown inside card cells renders as such.
+        expect(_paintedText(tester), isNot(contains('**默认**')));
+
+        await tester.tap(find.text('切回横表'));
+        await tester.pump();
+        expect(find.text('卡片视图'), findsOneWidget);
+        expect(find.byType(Table), findsOneWidget);
         expect(_paintedText(tester), isNot(contains('**默认**')));
       }
     });

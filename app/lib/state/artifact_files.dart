@@ -273,10 +273,12 @@ class ArtifactFiles {
     try {
       final sink = await part.open(mode: FileMode.write);
       try {
+        final prefetch = (stat.bytes ?? 0) > fileWindowBytes ? 4 : 1;
         await client.readFile(
           sessionId,
           artifact.path,
           maxBytes: maxBytes,
+          prefetch: prefetch,
           onChunk: (chunk) async {
             received += chunk.length;
             if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');

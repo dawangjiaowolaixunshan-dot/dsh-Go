@@ -669,7 +669,7 @@ class ChatController extends Notifier<ChatState> {
       if (connection != DshConnectionState.connected) _markSyncing();
       final stopping = _stoppingOperation;
       if (stopping != null && !_currentOperation(stopping)) _endStopping();
-      if (connection == DshConnectionState.connected && _watchEnded) {
+      if (connection == DshConnectionState.connected && (_watchEnded || state.streamLost)) {
         _listen(client, pulse);
       }
     });
@@ -699,6 +699,8 @@ class ChatController extends Notifier<ChatState> {
     } else if (_quiet) {
       _quiet = false;
       if (!building) _relisten();
+    } else if (!building && (_watchEnded || state.streamLost) && _resyncFuture == null) {
+      unawaited(resync());
     }
   }
 
@@ -787,7 +789,7 @@ class ChatController extends Notifier<ChatState> {
     return _resyncFuture = (() async {
       try {
         return await ready.timeout(
-              const Duration(seconds: 10),
+              const Duration(seconds: 15),
               onTimeout: () {
                 if (owner.mounted && identical(client, _client) && identical(listener, _listenOwner)) {
                   _listenOwner = Object();

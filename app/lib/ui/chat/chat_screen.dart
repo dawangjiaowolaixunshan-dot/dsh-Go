@@ -42,6 +42,7 @@ import '../../state/compose_inbox.dart';
 import '../../state/composer_insert.dart';
 import '../../state/phone_skill_use.dart';
 import '../../state/composer_quote.dart';
+import '../../state/connection_epoch.dart';
 import '../../state/connection_state.dart';
 import '../../state/draft_store.dart';
 import '../../state/drawer_view_state.dart';
@@ -127,6 +128,8 @@ import 'widgets/notice_row.dart';
 import 'widgets/permission_pill.dart';
 import 'widgets/plus_panel.dart';
 import 'widgets/quote_chip.dart';
+import 'widgets/quota_ring_badge.dart';
+import 'widgets/web_gemini_pill.dart';
 import 'widgets/read_only_bar.dart';
 import 'widgets/phone_skill_banner.dart';
 import 'widgets/unknown_results_banner.dart';
@@ -906,7 +909,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
             current.openApproval == null) {
       ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
     } else {
+      final syncErr = await ref.read(webGeminiOutsourceProvider.notifier).syncPendingBeforeSend(sessionId);
+      if (syncErr != null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(SnackBar(content: Text(syncErr)));
+        }
+        if (_sameHost(client)) _giveBack(sessionId, typed, drafts, quote: quote);
+        return;
+      }
       ok = await _sendVersionPrompt(chat, sessionId, text, client, attachments: drafts, mode: mode);
+      if (ok) ref.read(webGeminiOutsourceProvider.notifier).consumeAfterSend(sessionId);
       // A generation request, counted on top of its turn.
       if (ok && generate != null && mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.gen);
     }
@@ -1278,6 +1292,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         if (ownsDraft() && mounted) {
           final scope = DshGoScope(sessionId: ref.read(currentSessionProvider));
           unawaited(runNativeAction(context, ref, choice.action, scope: scope, composer: _nativeHost));
+        }
+        return;
+      }
+      if (choice is WebGeminiChoice) {
+        if (ownsDraft() && mounted) {
+          unawaited(_showModelSheet(initialWebPool: true));
+        }
+        return;
+      }
+      if (choice is SlashCommandChoice) {
+        if (ownsDraft() && mounted) {
+          final sid = ref.read(currentSessionProvider);
+          if (choice.sendNow && sid != null) {
+            final running = ref.read(chatProvider(sid)).running;
+            if (!running) {
+              final cmd = choice.command == '/compact' ? _resolveCompactCommand(sid) : choice.command;
+              unawaited(ref.read(chatProvider(sid).notifier).runCommand(cmd));
+            }
+          } else {
+            _insertText(choice.command);
+          }
         }
         return;
       }
@@ -1672,9 +1707,31 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     }
   }
 
+  String _resolveCompactCommand(String sessionId) {
+    final names = ref.read(slashCommandsProvider(sessionId)).map((c) => c.name.toLowerCase()).toSet();
+    if (names.contains('acompact')) return '/acompact';
+    if (names.contains('compact')) return '/compact';
+    if (names.contains('acp')) return '/acp';
+    return '/acompact';
+  }
+
+  void _compactSession(String sessionId) {
+    final chat = ref.read(chatProvider(sessionId));
+    if (chat.running) return;
+    unawaited(ref.read(chatProvider(sessionId).notifier).runCommand(_resolveCompactCommand(sessionId)));
+  }
+
   void _openUsage(String sessionId, ModelSelection? model) {
-    final turns = ref.read(chatProvider(sessionId)).turns;
-    showUsageSheet(context, sessionId: sessionId, model: model, speed: speedFigure(tracesTokensPerSecond(turns)));
+    final chat = ref.read(chatProvider(sessionId));
+    final turns = chat.turns;
+    showUsageSheet(
+      context,
+      sessionId: sessionId,
+      model: model,
+      speed: speedFigure(tracesTokensPerSecond(turns)),
+      onCompact: chat.running ? null : () => _compactSession(sessionId),
+      compactCommand: _resolveCompactCommand(sessionId),
+    );
   }
 
   /// The header's 语音通话 key: a call with the conversation on screen.
@@ -1739,9 +1796,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final host = ref.read(activeHostProvider);
     if (host.kind == HostKind.local) {
       ref.invalidate(localConnectionProvider);
+    } else if (host.kind == HostKind.relay) {
+      _softRebootRemote(reason: 'manual_tap');
     } else {
       ref.read(remoteConnectionProvider(host).notifier).retry();
     }
+  }
+
+  /// 0.5-second in-process soft cold reboot for remote hosts (equivalent to
+  /// force-killing and relaunching the app without leaving the current chat).
+  void _softRebootRemote({required String reason}) {
+    Feel.tick();
+    hardResetConnectionStack(ref, reason: reason, fastRelay: true);
+    _toast('正在闪电重连远程主机…');
   }
 
   void _onSuggestion(ChatSuggestion suggestion) {
@@ -1752,13 +1819,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     _focus.requestFocus();
   }
 
-  Future<void> _showModelSheet() {
+  Future<void> _showModelSheet({bool initialWebPool = false}) {
     final sessionId = ref.read(currentSessionProvider);
     final selection = sessionId == null ? ref.read(pendingModelProvider) : ref.read(chatProvider(sessionId)).model;
     return showModelSheet(
       context,
       current: selection ?? ref.read(currentModelCatalogProvider)?.defaultSelection,
       onSelected: _modelTarget(),
+      initialWebPool: initialWebPool,
     );
   }
 
@@ -2292,9 +2360,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                         onCall: isChild ? null : _callFromHeader,
                         // The title pill opens the whole session's details (on a
                         // wide window it folds and unfolds the panel beside us).
-                        onTitleTap: sessionId == null
-                            ? null
+                        // When a remote host is disconnected or on the new-chat
+                        // screen, tapping it triggers a sub-second soft reboot.
+                        onTitleTap: !local && !connected
+                            ? () => _softRebootRemote(reason: 'header_tap')
+                            : sessionId == null
+                            ? (!local ? () => _softRebootRemote(reason: 'header_tap') : null)
                             : () => SessionDetailPage.open(context, sessionId, toggle: true),
+                        // Long-pressing the title pill on any remote host forces
+                        // an immediate epoch-isolated soft cold reboot.
+                        onTitleLongPress: local
+                            ? null
+                            : () => _softRebootRemote(reason: 'header_long_press'),
                         // A phone's conversation has no room for it beside its title: the
                         // model is shown and picked at the composer's foot while typing.
                         // A new chat's title is only 「新对话」, so the model takes the
@@ -2680,11 +2757,28 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                                   labels: frameLabels(generate, generateModel, _drafts.length),
                                                 ),
                                         ),
-                                        accessory: sessionId == null || contextFraction == null
+                                        accessory: (sessionId == null || contextFraction == null) &&
+                                                ref.watch(activeQuotaSnapshotProvider) == null
                                             ? null
-                                            : ContextRing(
-                                                fraction: contextFraction,
-                                                onTap: () => _openUsage(sessionId, chat?.model),
+                                            : Builder(
+                                                builder: (_) {
+                                                  final hasContext = sessionId != null && contextFraction != null;
+                                                  final hasQuota = ref.watch(activeQuotaSnapshotProvider) != null;
+                                                  return Row(
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      if (hasQuota) const QuotaRingBadge(),
+                                                      if (hasContext)
+                                                        ContextRing(
+                                                          fraction: contextFraction,
+                                                          onTap: () => _openUsage(sessionId, chat?.model),
+                                                          onCompact: (chat?.running ?? false)
+                                                              ? null
+                                                              : () => _compactSession(sessionId),
+                                                        ),
+                                                    ],
+                                                  );
+                                                },
                                               ),
                                       ),
                                     ),
@@ -2714,6 +2808,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final capsule = generate == null
         ? null
         : GenerateCapsule(params: generate, onTap: () => _openGenerateSheet(generate), onExit: _exitGenerate);
+    ref.watch(webGeminiOutsourceProvider);
+    final webActive = ref.read(webGeminiOutsourceProvider.notifier).stateFor(sessionId).enabled;
+    final webCapsule = !webActive
+        ? null
+        : WebGeminiActiveCapsule(
+            sessionId: sessionId,
+            onTap: () => unawaited(_showModelSheet(initialWebPool: true)),
+            onDisable: () => unawaited(ref.read(webGeminiOutsourceProvider.notifier).disable(sessionId)),
+          );
     Widget? pill;
     if (!risk) {
       // Beside the activity strip ([_stripRisk]).
@@ -2725,19 +2828,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         // Beside the mode capsule it shrinks to its ⚠ (§4.2).
         pill = PermissionPill(
           preset: risky,
-          compact: capsule != null,
+          compact: capsule != null || webCapsule != null,
           onTap: () => unawaited(showPermissionSheet(context, sessionId)),
         );
       }
     }
-    if (capsule == null) return pill;
-    if (pill == null) return capsule;
+    final items = <Widget>[
+      ?pill,
+      ?webCapsule,
+      if (capsule != null) Flexible(child: capsule),
+    ];
+    if (items.isEmpty) return null;
+    if (items.length == 1) return items.single is Flexible ? capsule : items.single;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        pill,
-        const SizedBox(width: GenerateCapsuleMetrics.gap),
-        Flexible(child: capsule),
+        for (var i = 0; i < items.length; i++) ...[
+          if (i > 0) const SizedBox(width: GenerateCapsuleMetrics.gap),
+          items[i],
+        ],
       ],
     );
   }

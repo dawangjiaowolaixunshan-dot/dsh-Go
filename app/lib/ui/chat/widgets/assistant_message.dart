@@ -19,6 +19,7 @@ import '../dsh_ui/dsh_ui.dart';
 import '../../plugins/native/message_plugin_menu.dart';
 import '../../share/share_entry.dart' show shareReply;
 import '../render/markdown_body.dart';
+import 'bracket_choice_card.dart';
 import 'message_actions.dart';
 import 'message_selection.dart';
 import 'stream_row.dart';
@@ -57,6 +58,8 @@ class AssistantMessage extends StatefulWidget {
     this.onRegenerate,
     this.regenerating = false,
     this.onQuote,
+    this.onQuickReply,
+    this.onQuickFill,
     this.footnote,
   });
 
@@ -79,6 +82,12 @@ class AssistantMessage extends StatefulWidget {
 
   /// 「引用」:整条回复,或「选择文字」里选中的一段,放到输入框上方。
   final ValueChanged<String>? onQuote;
+
+  /// 未作答的 `[1] ... / [2] ...` 选项卡片快捷提交回调（null 表示已作答或只读）。
+  final Future<bool> Function(String text)? onQuickReply;
+
+  /// 将选中的选项填入输入框以便继续补充。
+  final ValueChanged<String>? onQuickFill;
 
   /// 回合脚注(这一轮在这条回复处结束),挂在操作行右端。
   final Widget? footnote;
@@ -207,27 +216,39 @@ class _AssistantMessageState extends State<AssistantMessage> {
     }
 
     final actions = widget.showActions && !streaming && text.isNotEmpty;
+    final parsedChoices = widget.onQuickReply != null && text.isNotEmpty ? parseBracketChoices(text) : null;
+    final hasInteractiveChoices = parsedChoices != null && parsedChoices.groups.isNotEmpty;
+    final displayText = hasInteractiveChoices ? parsedChoices.cleanedMarkdown : text;
     final reply = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (reasoning.isNotEmpty) ...[
           _thinkingPill(reasoning, streaming && text.isEmpty, streaming),
-          if (text.isNotEmpty && !_textAfterThinking) const SizedBox(height: 8),
+          if (displayText.isNotEmpty && !_textAfterThinking) const SizedBox(height: 8),
         ],
         // Always wrapped, streaming too: the Markdown subtree keeps its place
         // when the turn ends.
-        if (text.isNotEmpty)
+        if (displayText.isNotEmpty)
           _wrapAssistantBody(
             context,
             MessageSelection(
-              text: text,
+              text: displayText,
               onQuote: widget.onQuote,
               onMore: () => _menu(text),
               live: streaming,
-              child: _textAfterThinking ? _FirstTextIn(child: _markdown(text, streaming)) : _markdown(text, streaming),
+              child: _textAfterThinking
+                  ? _FirstTextIn(child: _markdown(displayText, streaming))
+                  : _markdown(displayText, streaming),
             ),
           ),
         if (item.interrupted) const _InterruptedMark(),
+        if (hasInteractiveChoices)
+          BracketChoiceCard(
+            key: ValueKey('bracket-choice-${item.id}'),
+            groups: parsedChoices.groups,
+            onSubmit: widget.onQuickReply!,
+            onFill: widget.onQuickFill,
+          ),
         // 一轮结束时和输入条上的胶囊同一节奏展开:胶囊收回多少,这里长出
         // 多少,回答不会先被顶上去再落回来。打开对话时已结束的轮直接展开。
         ExpandReveal(

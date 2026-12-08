@@ -233,8 +233,9 @@ void main() {
     expect(previewModeOf('site/index.HTML'), PreviewMode.web);
     expect(previewModeOf('saved.mhtml'), PreviewMode.text);
     expect(previewModeOf('r.pdf'), PreviewMode.pdf);
-    expect(previewModeOf('r.docx'), PreviewMode.unsupported);
-    expect(previewModeOf('r.docx', officeToPdf: true), PreviewMode.office);
+    expect(previewModeOf('r.docx'), PreviewMode.docx);
+    expect(previewModeOf('r.docx', officeToPdf: true), PreviewMode.docx);
+    expect(previewModeOf('build/app.apk'), PreviewMode.apk);
     expect(previewModeOf('r.xls', officeToPdf: true), PreviewMode.office);
     expect(previewModeOf('r.xlsx'), PreviewMode.workbook);
     expect(previewModeOf('r.tsv'), PreviewMode.table);

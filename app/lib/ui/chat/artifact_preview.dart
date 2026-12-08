@@ -23,14 +23,17 @@ import '../../media/gallery.dart' show imageProviderBytes, mediaChannelProvider;
 import '../../media/video.dart';
 import '../../state/artifact_files.dart';
 import '../../state/artifacts.dart';
+import '../../state/docx_files.dart';
 import '../../state/image_snapshots.dart';
 import '../../state/sheet_files.dart';
 import '../../state/workspace_state.dart';
+import '../../update/installer.dart';
 import '../common/breadcrumb_row.dart';
 import '../common/capsule_chip.dart';
 import '../common/list_page_row.dart';
 import '../../feel/feel.dart';
 import '../files/file_glyph.dart';
+import '../files/folder_link_router.dart' show openWorkspaceLinkPath;
 import '../files/table_view.dart';
 import '../files/workspace_browser.dart' show WorkspaceCardSliver, WorkspaceSearchField;
 import '../session/workspace_files.dart' show formatBytes;
@@ -93,6 +96,12 @@ enum PreviewMode {
   /// XLSX, read on the phone.
   workbook,
 
+  /// DOCX, read on the phone.
+  docx,
+
+  /// Android APK, downloaded and handed to the system installer.
+  apk,
+
   /// CSV / TSV.
   table,
   markdown,
@@ -115,7 +124,9 @@ enum PreviewMode {
 /// Unknown types try text: a binary file then says it can't be previewed.
 PreviewMode previewModeOf(String path, {bool officeToPdf = false}) {
   final ext = _extensionOf(path);
+  if (ext == 'apk') return PreviewMode.apk;
   if (ext == 'xlsx' || ext == 'xlsm') return PreviewMode.workbook;
+  if (ext == 'docx') return PreviewMode.docx;
   if (ext == 'csv' || ext == 'tsv') return PreviewMode.table;
   if (ext == 'zip') return PreviewMode.archive;
   if (ext == 'html' || ext == 'htm') return PreviewMode.web;
@@ -256,12 +267,17 @@ Future<Artifact> _absolute(WidgetRef ref, String sessionId, Artifact artifact) a
     ),
     'workspace-file/too-large' => (title: appL10n.viewArtifactLarge, message: null, fix: _Fix.open),
     'workspace-file/not-found' || 'missing' => (title: appL10n.viewArtifactMissing, message: null, fix: _Fix.none),
-    'workspace-file/not-regular-file' => (title: appL10n.viewArtifactNotFile, message: null, fix: _Fix.none),
+    'workspace-file/not-regular-file' => (title: appL10n.viewArtifactNotFile, message: null, fix: _Fix.folder),
+    'workspace-file/outside-workspace' || 'WORKSPACE_PATH_DENIED' => (
+      title: '该路径在当前工作区之外',
+      message: '请通过「打开文件夹」浏览其所在目录。',
+      fix: _Fix.folder,
+    ),
     _ => (title: appL10n.viewArtifactOpenFailed, message: artifactErrorText(error), fix: _Fix.retry),
   };
 }
 
-enum _Fix { none, retry, open }
+enum _Fix { none, retry, open, folder }
 
 /// 一个文件的预览页:图片可缩放,PDF 逐页显示,Markdown 排版显示,文本带行号,
 /// 表格固定表头。右上角:分享和更多操作(打开、存到「下载」、复制路径)。
@@ -483,9 +499,10 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     // Only Office files depend on the connection (can the Host convert?).
     final office = isOfficePath(_artifact.path);
     final convert = office && ref.watch(artifactFilesProvider).canConvertOffice;
-    var mode = previewModeOf(_artifact.path, officeToPdf: convert);
+    final rawMode = previewModeOf(_artifact.path, officeToPdf: convert);
+    var mode = rawMode;
     if (mode == PreviewMode.table && _asText) mode = PreviewMode.text;
-    if (mode == PreviewMode.workbook && _asPdf) mode = PreviewMode.office;
+    if ((mode == PreviewMode.workbook || mode == PreviewMode.docx) && _asPdf) mode = PreviewMode.office;
 
     if (mode == PreviewMode.image && (!_gone || _images.length > 1)) {
       final artifact = _artifact;
@@ -531,7 +548,7 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
       );
     }
     final rendered = mode == PreviewMode.web || mode == PreviewMode.svg;
-    // Rendered or as source: one button flips between them.
+    // Rendered or as source, or DOCX native vs PDF: one button flips between them.
     final actions = [
       if (rendered)
         GlassIconButton(
@@ -539,6 +556,14 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
           icon: _source ? AppIcons.preview : AppIcons.code,
           tooltip: _source ? l10n.viewShowRendered : l10n.viewShowSource,
           onPressed: () => setState(() => _source = !_source),
+        )
+      else if (rawMode == PreviewMode.docx && convert)
+        GlassIconButton(
+          icon: _asPdf ? Icons.article_rounded : Icons.picture_as_pdf_rounded,
+          tooltip: _asPdf
+              ? (AppLocale.isEnglish ? 'Native Word view' : '原生极速阅读')
+              : (AppLocale.isEnglish ? 'PDF layout view' : '原版式 PDF 预览'),
+          onPressed: () => setState(() => _asPdf = !_asPdf),
         ),
       ..._actions,
     ];
@@ -603,6 +628,24 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
           artifact: _artifact,
           revision: _revision,
           onOpen: _openElsewhere,
+        ),
+        PreviewMode.apk => _ApkPreview(
+          key: ValueKey(_artifact.path),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          onOpenElsewhere: _openElsewhere,
+        ),
+        PreviewMode.docx => _DocxPreview(
+          key: ValueKey(_artifact.path),
+          sessionId: widget.sessionId,
+          artifact: _artifact,
+          revision: _revision,
+          onOpen: _openElsewhere,
+          onFallbackPdf: () {
+            if (!convert || _asPdf) return false;
+            setState(() => _asPdf = true);
+            return true;
+          },
         ),
         PreviewMode.pdf || PreviewMode.office => _PdfPreview(
           key: ValueKey(mode),
@@ -726,6 +769,7 @@ Widget _noticeFor(
   required Artifact artifact,
   VoidCallback? onRetry,
   VoidCallback? onOpen,
+  VoidCallback? onOpenFolder,
   int? bytes,
   bool sized = true,
 }) {
@@ -741,6 +785,7 @@ Widget _noticeFor(
       _Fix.none => AppIcons.deleted,
       _Fix.retry => AppIcons.error,
       _Fix.open => null,
+      _Fix.folder => AppIcons.folder,
     },
     title: problem.title,
     message: tooLarge
@@ -752,8 +797,13 @@ Widget _noticeFor(
       _Fix.none => null,
       _Fix.retry => appL10n.commonRetry,
       _Fix.open => appL10n.commonOpenWith,
+      _Fix.folder => onOpenFolder == null ? null : '打开文件夹',
     },
-    onAction: problem.fix == _Fix.retry ? onRetry : onOpen,
+    onAction: switch (problem.fix) {
+      _Fix.retry => onRetry,
+      _Fix.folder => onOpenFolder,
+      _ => onOpen,
+    },
   );
 }
 
@@ -1007,6 +1057,14 @@ class _TextPreviewState extends ConsumerState<_TextPreview> {
             unawaited(_load());
           },
           onOpen: widget.onOpen,
+          onOpenFolder: () => unawaited(
+            openWorkspaceLinkPath(
+              context,
+              sessionId: widget.sessionId,
+              path: artifact.path,
+              forceFolderCheck: true,
+            ),
+          ),
         ),
       );
     } else if (!_loaded) {
@@ -1946,6 +2004,330 @@ class _PdfPageState extends State<_PdfPage> {
             semanticLabel: l10n.viewArtifactPage(widget.index + 1),
           );
         },
+      ),
+    );
+  }
+}
+
+class _DocxPreview extends ConsumerStatefulWidget {
+  const _DocxPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.revision,
+    required this.onFallbackPdf,
+    this.onOpen,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final int revision;
+  final bool Function() onFallbackPdf;
+  final VoidCallback? onOpen;
+
+  @override
+  ConsumerState<_DocxPreview> createState() => _DocxPreviewState();
+}
+
+class _DocxPreviewState extends ConsumerState<_DocxPreview> {
+  DocxDocument? _doc;
+  Object? _error;
+  int _token = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(_DocxPreview old) {
+    super.didUpdateWidget(old);
+    if (old.revision != widget.revision) unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    final token = ++_token;
+    try {
+      final files = ref.read(artifactFilesProvider);
+      if (!files.isLocal) {
+        final source = ref.read(workspaceSourceProvider(widget.sessionId));
+        final stat = await source?.stat(widget.artifact.path);
+        if ((stat?.bytes ?? 0) > _workbookBytes) {
+          throw DshRemoteException('workspace-file/too-large', 'docx', {});
+        }
+      }
+      final file = await files.materialize(widget.sessionId, await _absolute(ref, widget.sessionId, widget.artifact));
+      final bytes = await file.readAsBytes();
+      final doc = await compute(_parseDocxInIsolate, bytes);
+      if (!mounted || token != _token) return;
+      if (doc.isEmpty && widget.onFallbackPdf()) return;
+      setState(() {
+        _doc = doc;
+        _error = null;
+      });
+    } on DocxFormatException catch (error) {
+      if (!mounted || token != _token) return;
+      if (!widget.onFallbackPdf()) setState(() => _error = error);
+    } catch (error) {
+      if (!mounted || token != _token) return;
+      if (_doc == null) setState(() => _error = error);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    if (_error case final error?) {
+      final message = error is DocxFormatException
+          ? (AppLocale.isEnglish ? 'Unable to parse this Word document directly.' : '无法直接解析此 Word 文档，可尝试用其他应用打开。')
+          : error.toString();
+      return PreviewNotice(
+        glyph: FileGlyph(name: widget.artifact.name, size: 56),
+        title: l10n.viewArtifactNoPreview,
+        message: message,
+        actionLabel: l10n.commonOpenWith,
+        onAction: widget.onOpen,
+      );
+    }
+    final doc = _doc;
+    if (doc == null) return const _Spinner();
+    if (doc.isEmpty) {
+      return PreviewNotice(
+        glyph: FileGlyph(name: widget.artifact.name, size: 56),
+        title: AppLocale.isEnglish ? 'Empty Word document' : '文档暂无文字内容',
+        message: AppLocale.isEnglish ? 'This document may contain only images or drawings.' : '该 Word 文档可能仅含图片或特殊排版，可用其他应用查看。',
+        actionLabel: l10n.commonOpenWith,
+        onAction: widget.onOpen,
+      );
+    }
+    final pad = EdgeInsets.fromLTRB(18, 14, 18, MediaQuery.paddingOf(context).bottom + 28);
+    return SelectionArea(
+      child: SingleChildScrollView(
+        padding: pad,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            MarkdownBody(text: doc.markdown),
+            if (doc.truncated) ...[
+              const SizedBox(height: 16),
+              Text(
+                AppLocale.isEnglish
+                    ? 'Long document truncated for fast preview. Open in another app or switch to PDF for full content.'
+                    : '文档较长，已截断显示前部分内容；可点击右上角切换 PDF 预览或用其他应用查看全文。',
+                style: TextStyle(fontSize: 12.5, color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+DocxDocument _parseDocxInIsolate(Uint8List bytes) => parseDocxBytes(bytes);
+
+class _ApkPreview extends ConsumerStatefulWidget {
+  const _ApkPreview({
+    super.key,
+    required this.sessionId,
+    required this.artifact,
+    required this.onOpenElsewhere,
+  });
+
+  final String sessionId;
+  final Artifact artifact;
+  final VoidCallback? onOpenElsewhere;
+
+  @override
+  ConsumerState<_ApkPreview> createState() => _ApkPreviewState();
+}
+
+class _ApkPreviewState extends ConsumerState<_ApkPreview> {
+  static const _maxApkBytes = 512 * 1024 * 1024; // 512 MiB
+  static const _installer = ChannelUpdateInstaller();
+
+  File? _downloaded;
+  bool _downloading = false;
+  bool _installing = false;
+  double? _progress;
+  String? _status;
+  String? _error;
+
+  Future<void> _downloadAndInstall() async {
+    if (_downloading || _installing) return;
+    final isEn = AppLocale.isEnglish;
+    setState(() {
+      _error = null;
+      _status = null;
+    });
+
+    File? apkFile = _downloaded;
+    if (apkFile == null || !apkFile.existsSync()) {
+      setState(() {
+        _downloading = true;
+        _progress = null;
+      });
+      try {
+        final path = await _absolute(ref, widget.sessionId, widget.artifact);
+        apkFile = await ref.read(artifactFilesProvider).materialize(
+          widget.sessionId,
+          path,
+          maxBytes: _maxApkBytes,
+          onProgress: (fraction) {
+            if (!mounted) return;
+            setState(() => _progress = fraction?.clamp(0.0, 1.0));
+          },
+        );
+        if (!mounted) return;
+        setState(() {
+          _downloaded = apkFile;
+          _downloading = false;
+          _progress = 1.0;
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _downloading = false;
+          _error = isEn ? 'Download failed: $e' : '下载失败：$e';
+        });
+        return;
+      }
+    }
+
+    if (!Platform.isAndroid) {
+      widget.onOpenElsewhere?.call();
+      return;
+    }
+
+    setState(() {
+      _installing = true;
+      _status = isEn ? 'Launching Android installer...' : '正在唤起安卓安装器…';
+    });
+    try {
+      final allowed = await _installer.canRequestInstalls();
+      if (!allowed) {
+        await _installer.openInstallPermission();
+        if (!mounted) return;
+        setState(() {
+          _installing = false;
+          _status = isEn
+              ? 'Please enable "Install unknown apps", then tap Install again.'
+              : '请先在系统页允许「安装未知应用」，返回后再点一次安装即可。';
+        });
+        return;
+      }
+
+      var launched = await _installer.openWithSystemInstaller(apkFile.path);
+      if (!launched) {
+        final res = await _installer.install(apkFile.path);
+        launched = res.status == InstallStatus.success || res.status == InstallStatus.aborted;
+        if (!launched && mounted) {
+          setState(() {
+            _installing = false;
+            _error = res.message ?? (isEn ? 'Install failed' : '拉起安装器失败，可点右上角用其他应用打开');
+          });
+          return;
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _installing = false;
+        _status = isEn ? 'Installer opened.' : '已唤起系统安装器，按提示确认安装即可。';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _installing = false;
+        _error = isEn ? 'Install error: $e' : '唤起安装器失败：$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isEn = AppLocale.isEnglish;
+    final pct = _progress == null ? '' : ' ${(_progress! * 100).round()}%';
+    final hasLocal = _downloaded != null && _downloaded!.existsSync();
+
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 68,
+                height: 68,
+                decoration: BoxDecoration(
+                  color: scheme.primaryContainer.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Icon(Icons.android_rounded, size: 38, color: scheme.primary),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                widget.artifact.name,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+              if (widget.artifact.bytes != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  formatBytes(widget.artifact.bytes!),
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ],
+              const SizedBox(height: 20),
+              if (_downloading) ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(value: _progress, minHeight: 8),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  isEn ? 'Downloading APK$pct...' : '正在从电脑拉取安装包$pct…',
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ] else ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _installing ? null : _downloadAndInstall,
+                    icon: Icon(hasLocal ? Icons.install_mobile_rounded : Icons.download_rounded),
+                    label: Text(
+                      _installing
+                          ? (isEn ? 'Opening installer...' : '正在打开安装器…')
+                          : hasLocal
+                          ? (isEn ? 'Install APK' : '立即安装 APK')
+                          : (isEn ? 'Download & Install APK' : '下载并安装 APK'),
+                    ),
+                  ),
+                ),
+              ],
+              if (_status != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _status!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.primary),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }
