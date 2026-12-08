@@ -48,8 +48,12 @@ class DshFileStat {
   final int? bytes;
 }
 
-/// Byte window size for paged reads (the Host caps one window at 2 MiB).
+/// Byte window size for paged reads over direct LAN links (the Host caps one window at 2 MiB).
 const int fileWindowBytes = 2 * 1024 * 1024;
+
+/// Gentle byte window size for paged reads over remote Relay/WebRTC tunnels so
+/// large file frames never starve control heartbeats (head-of-line blocking).
+const int relayFileWindowBytes = 512 * 1024;
 
 extension DshFilesApi on DshClient {
   /// `workspaceFiles/stat`: [path] absolute or relative to the Session's
@@ -96,6 +100,8 @@ extension DshFilesApi on DshClient {
     void Function(int received, int? total)? onProgress,
     int? maxBytes,
     int prefetch = 1,
+    int startOffset = 0,
+    int? windowBytes,
   }) async {
     final stat = await statFile(sessionId, path);
     final total = stat.bytes;
@@ -105,11 +111,16 @@ extension DshFilesApi on DshClient {
         'limit': maxBytes,
       });
     }
-    onProgress?.call(0, total);
+    final resumeOffset = startOffset > 0 ? startOffset : 0;
+    final effectiveWindow = (windowBytes ?? fileWindowBytes).clamp(64 * 1024, fileWindowBytes);
+    onProgress?.call(resumeOffset, total);
+    if (total != null && resumeOffset >= total) {
+      return resumeOffset;
+    }
     if (!supportsEndpoint('workspaceFiles/readBytes')) {
       throw DshRemoteException('workspace-file/unsupported', 'this connection cannot read file bytes', {'path': path});
     }
-    var delivered = 0;
+    var delivered = resumeOffset;
     Future<void> sink(Uint8List chunk) async {
       delivered += chunk.length;
       await onChunk(chunk);
@@ -117,11 +128,12 @@ extension DshFilesApi on DshClient {
 
     // Fast path for LAN / direct HTTP connections on medium-large files (2~24 MiB):
     // download raw binary via `GET /api/file` directly, avoiding Base64 RPC overhead.
-    // Files > 24 MiB stay on 2 MiB x 6-way streaming windows so memory stays bounded
-    // (~12 MiB peak) and the UI progress bar updates smoothly without OOM risk.
+    // Files > 24 MiB stay on streaming windows so memory stays bounded and progress
+    // updates smoothly without OOM risk.
     const maxWholeHttpBytes = 24 * 1024 * 1024;
     final directCarrier = this.carrier;
-    if (directCarrier is DshHttpCarrier &&
+    if (resumeOffset == 0 &&
+        directCarrier is DshHttpCarrier &&
         total != null &&
         total > fileWindowBytes &&
         total <= maxWholeHttpBytes &&
@@ -146,6 +158,8 @@ extension DshFilesApi on DshClient {
         total,
         stat.version.isEmpty ? null : stat.version,
         prefetch: prefetch,
+        startOffset: resumeOffset,
+        windowBytes: effectiveWindow,
       );
     } on DshProtocolException {
       // An HTTP answer this client cannot decode: the plain file route, if
@@ -191,9 +205,11 @@ extension DshFilesApi on DshClient {
     int? total,
     String? expectedVersion, {
     int prefetch = 1,
+    int startOffset = 0,
+    int windowBytes = fileWindowBytes,
   }) async {
     final maxInFlight = prefetch.clamp(1, 6);
-    if (maxInFlight <= 1 || total == null || total <= fileWindowBytes) {
+    if (maxInFlight <= 1 || total == null || (total - startOffset) <= windowBytes) {
       return _readWindowsSerial(
         sessionId,
         path,
@@ -202,7 +218,8 @@ extension DshFilesApi on DshClient {
         maxBytes,
         total,
         expectedVersion,
-        startOffset: 0,
+        startOffset: startOffset,
+        windowBytes: windowBytes,
       );
     }
 
@@ -224,18 +241,18 @@ extension DshFilesApi on DshClient {
       }
     }
 
-    var nextRequestOffset = 0;
+    var nextRequestOffset = startOffset;
     final requestCap = maxBytes == null ? total : math.min(total, maxBytes);
     void enqueueUpToLimit() {
       while (pending.length < maxInFlight && nextRequestOffset < requestCap) {
-        final length = math.min(fileWindowBytes, requestCap - nextRequestOffset);
+        final length = math.min(windowBytes, requestCap - nextRequestOffset);
         final future = requestWindow(nextRequestOffset, length);
         pending.addLast((requestedLength: length, future: future));
         nextRequestOffset += length;
       }
     }
 
-    var offset = 0;
+    var offset = startOffset;
     var versionRef = expectedVersion;
     try {
       enqueueUpToLimit();
@@ -264,7 +281,7 @@ extension DshFilesApi on DshClient {
         if (value['eof'] == true || data.isEmpty) {
           return offset;
         }
-        // If a Host caps responses below fileWindowBytes, pre-queued offsets
+        // If a Host caps responses below windowBytes, pre-queued offsets
         // would skip bytes; discard them cleanly and finish serially.
         if (data.length < current.requestedLength) {
           drainPending();
@@ -277,6 +294,7 @@ extension DshFilesApi on DshClient {
             total,
             versionRef,
             startOffset: offset,
+            windowBytes: windowBytes,
           );
         }
         enqueueUpToLimit();
@@ -291,6 +309,7 @@ extension DshFilesApi on DshClient {
         total,
         versionRef,
         startOffset: offset,
+        windowBytes: windowBytes,
       );
     } finally {
       drainPending();
@@ -306,6 +325,7 @@ extension DshFilesApi on DshClient {
     int? total,
     String? expectedVersion, {
     required int startOffset,
+    int windowBytes = fileWindowBytes,
   }) async {
     var offset = startOffset;
     while (true) {
@@ -314,7 +334,7 @@ extension DshFilesApi on DshClient {
           'workspaceFileScopeId': sessionId,
           'path': path,
           'options': {
-            'range': {'offset': offset, 'length': fileWindowBytes},
+            'range': {'offset': offset, 'length': windowBytes},
           },
         }),
       );

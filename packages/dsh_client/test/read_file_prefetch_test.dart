@@ -209,4 +209,34 @@ void main() {
     expect(caught, same(failure));
     expect(zoneErrors, isEmpty);
   });
+
+  test('resumable startOffset with relay 512 KiB window and 2-way prefetch continues cleanly', () async {
+    final totalBytes = relayFileWindowBytes * 5 + 4321;
+    final resumeFrom = relayFileWindowBytes * 2;
+    final payload = _patternedBytes(totalBytes);
+    final carrier = _PrefetchCarrier(
+      payload,
+      delayByOffset: (_) => const Duration(milliseconds: 5),
+    );
+    final client = DshClient.withCarrier(carrier);
+    addTearDown(client.close);
+
+    final out = BytesBuilder(copy: false);
+    final progressPoints = <int>[];
+    final finalOffset = await client.readFile(
+      's',
+      'resume.apk',
+      prefetch: 2,
+      startOffset: resumeFrom,
+      windowBytes: relayFileWindowBytes,
+      onChunk: (chunk) => out.add(chunk),
+      onProgress: (got, _) => progressPoints.add(got),
+    );
+
+    expect(finalOffset, totalBytes);
+    expect(carrier.maxObservedInFlight, lessThanOrEqualTo(2));
+    expect(progressPoints.first, resumeFrom);
+    expect(progressPoints.last, totalBytes);
+    expect(out.takeBytes(), payload.sublist(resumeFrom));
+  });
 }

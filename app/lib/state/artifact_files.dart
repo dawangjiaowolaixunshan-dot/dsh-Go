@@ -265,6 +265,76 @@ class ArtifactFiles {
       }
     }
     await dir.create(recursive: true);
+    final isDirectHttp = client.carrier is DshHttpCarrier;
+    final windowBytes = isDirectHttp ? fileWindowBytes : relayFileWindowBytes;
+    final prefetch = (stat.bytes ?? 0) > windowBytes ? (isDirectHttp ? 6 : 2) : 1;
+
+    // Resumable download path for large files (> 4 MiB, e.g. APKs & videos) so
+    // a brief mobile/relay drop preserves already-downloaded bytes instead of
+    // restarting from 0%.
+    final useResumable = (stat.bytes ?? 0) > 4 * 1024 * 1024 && stat.version.isNotEmpty;
+    if (useResumable) {
+      final resumePart = File('${dir.path}/.resume.part');
+      final resumeMarker = File('${dir.path}/.resume.version');
+      var startOffset = 0;
+      if (await resumePart.exists() && await resumeMarker.exists()) {
+        try {
+          final prevVersion = await resumeMarker.readAsString();
+          final existingLen = await resumePart.length();
+          if (prevVersion == stat.version && existingLen > 0 && existingLen < (stat.bytes ?? 0)) {
+            startOffset = existingLen;
+          } else {
+            await resumePart.delete().catchError((_) => resumePart);
+          }
+        } catch (_) {
+          startOffset = 0;
+        }
+      }
+      await resumeMarker.writeAsString(stat.version);
+      var received = startOffset;
+      final sink = await resumePart.open(mode: startOffset > 0 ? FileMode.append : FileMode.write);
+      try {
+        await client.readFile(
+          sessionId,
+          artifact.path,
+          maxBytes: maxBytes,
+          prefetch: prefetch,
+          startOffset: startOffset,
+          windowBytes: windowBytes,
+          onChunk: (chunk) async {
+            received += chunk.length;
+            if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
+            await sink.writeFrom(chunk);
+          },
+          onProgress: onProgress == null
+              ? null
+              : (got, total) => onProgress(total == null || total == 0 ? null : got / total),
+        );
+        await sink.flush();
+      } catch (e) {
+        // Only discard partial bytes if the file itself changed or exceeded limits;
+        // on transport drops keep `.resume.part` so the next tap continues seamlessly.
+        final code = switch (e) {
+          DshRemoteException(:final code) => code,
+          ArtifactError(:final code) => code,
+          _ => '',
+        };
+        if (code == 'workspace-file/changed' || code == 'workspace-file/too-large') {
+          await resumePart.delete().catchError((_) => resumePart);
+          await resumeMarker.delete().catchError((_) => resumeMarker);
+        }
+        rethrow;
+      } finally {
+        await sink.close();
+      }
+      await _serializePublish(dir.path, () async {
+        await resumePart.rename(target.path);
+        await marker.writeAsString(stat.version);
+        await resumeMarker.delete().catchError((_) => resumeMarker);
+      });
+      return target;
+    }
+
     // A thumbnail and its preview can download together. Each owns its
     // temporary directory, including cleanup after a failed read.
     final staging = await dir.createTemp('.part-');
@@ -273,12 +343,12 @@ class ArtifactFiles {
     try {
       final sink = await part.open(mode: FileMode.write);
       try {
-        final prefetch = (stat.bytes ?? 0) > fileWindowBytes ? 6 : 1;
         await client.readFile(
           sessionId,
           artifact.path,
           maxBytes: maxBytes,
           prefetch: prefetch,
+          windowBytes: windowBytes,
           onChunk: (chunk) async {
             received += chunk.length;
             if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
