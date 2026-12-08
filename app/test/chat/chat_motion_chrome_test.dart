@@ -317,8 +317,8 @@ void main() {
       expect(tester.getSize(pillScramble), lockedSize);
 
       await tester.pump(const Duration(milliseconds: 280));
-      expect(find.text('V41 Flash 低'), findsOneWidget);
-      expect(find.text('V41 Flash'), findsWidgets);
+      expect(find.text('反重力 · V41 Flash 低'), findsOneWidget);
+      expect(find.text('反重力 · V41 Flash'), findsWidgets);
       expect(tester.takeException(), isNull);
     });
   });

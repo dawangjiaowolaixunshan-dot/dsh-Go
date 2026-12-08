@@ -46,6 +46,7 @@ import '../plugins/plugins_screen.dart';
 import '../plugins/seats/plugin_settings_tiles.dart';
 import '../plugins/seats/seat_probe.dart';
 import '../providers/providers_page.dart';
+import '../remote/host_ops_page.dart';
 import '../remote/host_status.dart';
 import '../remote/remote_screen.dart';
 import '../shell/brand_mark.dart';
@@ -306,6 +307,13 @@ class SettingsScreen extends ConsumerWidget {
               spot: SettingsIndex.entry(SettingsPageId.engineParams),
               value: Text(hostName),
               onTap: () => _push(context, const EngineSettingsHubPage()),
+            ),
+            SettingsTile(
+              icon: Icons.restart_alt_rounded,
+              tint: SettingsHues.hosts,
+              title: '电脑端更新与重启',
+              value: Text(host.isLocal ? '需连接电脑端' : hostName),
+              onTap: () => _push(context, const HostOpsPage()),
             ),
           ],
         ),

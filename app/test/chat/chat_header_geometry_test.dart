@@ -187,7 +187,7 @@ void main() {
               if (compact) {
                 expect(chip.width, closeTo(ModelChip.compactWidth, 0.01));
               }
-              final depth = words?.text.toPlainText().contains('·') ?? false;
+              final depth = words?.text.toPlainText().contains('· 高') ?? false;
               final em = scale * 15;
 
               // 「· 高」 goes before anything is cut, so it never shows
@@ -237,9 +237,10 @@ void main() {
     }
 
     testWidgets('a short title leaves the chip whole, depth included', (tester) async {
-      await _pump(tester, width: 360, scale: 1, title: '新对话', status: '本机');
+      // With the dual-pool prefix ('反重力 · '), a 390dp phone leaves room for the whole chip + depth.
+      await _pump(tester, width: 390, scale: 1, title: '新对话', status: '本机');
       final words = _chipWords(tester)!;
-      expect(words.text.toPlainText(), 'V4 Pro · 高');
+      expect(words.text.toPlainText(), '反重力 · V4 Pro · 高');
       expect(words.didExceedMaxLines, isFalse);
       expect(_paragraph(tester, '新对话').didExceedMaxLines, isFalse);
     });
@@ -247,8 +248,8 @@ void main() {
     testWidgets('the depth is still read out when it is not shown', (tester) async {
       final semantics = tester.ensureSemantics();
       await _pump(tester, width: 360, scale: 1, title: long, status: '本机');
-      expect(find.text('V4 Pro · 高'), findsNothing);
-      expect(find.text('V4 Pro'), findsOneWidget);
+      expect(find.text('反重力 · V4 Pro · 高'), findsNothing);
+      expect(find.text('反重力 · V4 Pro'), findsOneWidget);
       expect(
         tester.getSemantics(find.bySemanticsLabel('模型：V4 Pro，思考深度高')),
         isSemantics(isButton: true, hasTapAction: true),

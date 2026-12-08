@@ -14,7 +14,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
 import '../../state/models_state.dart';
+import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../../state/settings_state.dart';
+import 'widgets/web_gemini_pill.dart';
 import '../common/app_sheet.dart';
 import '../common/empty_view.dart';
 import '../common/pressable.dart';
@@ -74,22 +76,37 @@ class ComposerModelPill extends ConsumerWidget {
     final l10n = context.l10n;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final isEn = AppLocale.isEnglish;
     final catalog = ref.watch(currentModelCatalogProvider);
     final effective = selection ?? catalog?.defaultSelection;
     final effort = effective?.reasoningEffort;
     final name = modelShortName(effective, catalog);
-    final label = effort == null ? name : '$name ${effortLabel(effort)}';
+    final sessionId = ref.watch(currentSessionProvider);
+    ref.watch(webGeminiOutsourceProvider);
+    final webState = ref.read(webGeminiOutsourceProvider.notifier).stateFor(sessionId);
+    final webActive = webState.enabled;
+    final accent = webGeminiAccentColor(context);
+
+    final agyPrefix = isEn ? 'AGY' : '反重力';
+    final label = webActive
+        ? webState.chipLabel(isEn)
+        : (effective == null
+              ? name
+              : (effort == null ? '$agyPrefix · $name' : '$agyPrefix · $name ${effortLabel(effort)}'));
     void open() {
       Composer.prepareFooterAction(context);
-      showModelSheet(context, current: effective, onSelected: onSelected);
+      showModelSheet(context, current: effective, onSelected: onSelected, initialWebPool: webActive);
     }
 
     return Semantics(
       button: true,
-      label: [
-        l10n.viewModelLabel(name),
-        if (effort != null) l10n.viewModelEffortLabel(effortLabel(effort)),
-      ].join(l10n.viewListSeparator),
+      label: webActive
+          ? label
+          : [
+              l10n.viewModelLabel(name),
+              if (effort != null) l10n.viewModelEffortLabel(effortLabel(effort)),
+            ].join(l10n.viewListSeparator),
       excludeSemantics: true,
       onTap: open,
       child: Pressable(
@@ -102,7 +119,14 @@ class ComposerModelPill extends ConsumerWidget {
           child: Container(
             constraints: const BoxConstraints(minHeight: 36),
             padding: const EdgeInsets.symmetric(horizontal: 12),
-            decoration: ShapeDecoration(color: colors.onSurface.withValues(alpha: 0.06), shape: const StadiumBorder()),
+            decoration: ShapeDecoration(
+              color: webActive
+                  ? accent.withValues(alpha: isDark ? 0.18 : 0.11)
+                  : colors.onSurface.withValues(alpha: 0.06),
+              shape: StadiumBorder(
+                side: webActive ? BorderSide(color: accent.withValues(alpha: 0.42)) : BorderSide.none,
+              ),
+            ),
             // As wide as its words: the row's free space stays between it and the keys.
             child: Center(
               widthFactor: 1,
@@ -117,8 +141,8 @@ class ComposerModelPill extends ConsumerWidget {
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.labelMedium?.copyWith(
                     fontSize: 12.5,
-                    color: colors.onSurface,
-                    fontWeight: FontWeight.w400,
+                    color: webActive ? accent : colors.onSurface,
+                    fontWeight: webActive ? FontWeight.w600 : FontWeight.w400,
                   ),
                 ),
               ),
@@ -156,22 +180,36 @@ class ModelChip extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
     final theme = Theme.of(context);
+    final isEn = AppLocale.isEnglish;
     final catalog = ref.watch(currentModelCatalogProvider);
     final effective = selection ?? catalog?.defaultSelection;
     final effort = effective?.reasoningEffort;
-    final label = modelShortName(effective, catalog);
+    final baseLabel = modelShortName(effective, catalog);
+    final sessionId = ref.watch(currentSessionProvider);
+    ref.watch(webGeminiOutsourceProvider);
+    final webState = ref.read(webGeminiOutsourceProvider.notifier).stateFor(sessionId);
+    final webActive = webState.enabled;
+    final accent = webGeminiAccentColor(context);
+    final label = webActive
+        ? webState.chipLabel(isEn)
+        : (effective == null ? baseLabel : '${isEn ? 'AGY' : '反重力'} · $baseLabel');
+    final effectiveEffort = webActive ? null : effort;
     final quick = AppMotion.of(context, AppMotion.quick);
     final scramble = AppMotion.textScramble(context);
     final em = MediaQuery.textScalerOf(context).scale(13);
-    final style = theme.textTheme.labelMedium?.copyWith(fontSize: 13);
-    void open() => showModelSheet(context, current: effective, onSelected: onSelected);
+    final style = theme.textTheme.labelMedium?.copyWith(
+      fontSize: 13,
+      color: webActive ? accent : null,
+      fontWeight: webActive ? FontWeight.w600 : null,
+    );
+    void open() => showModelSheet(context, current: effective, onSelected: onSelected, initialWebPool: webActive);
     final chipLabel = scramble
         ? _ChipLabel(
             gap: 5,
             minTextWidth: em * 2.5,
-            maxTextWidth: em * 10,
+            maxTextWidth: em * 12,
             children: [
-              if (effort != null)
+              if (effectiveEffort != null)
                 Row(
                   key: const ValueKey('chip-name-effort'),
                   mainAxisSize: MainAxisSize.min,
@@ -182,7 +220,7 @@ class ModelChip extends ConsumerWidget {
                     ConstrainedBox(
                       constraints: BoxConstraints(maxWidth: em * 4.5),
                       child: TextScramble(
-                        ' · ${effortLabel(effort)}',
+                        ' · ${effortLabel(effectiveEffort)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: style?.copyWith(color: theme.colorScheme.onSurfaceVariant, fontWeight: FontWeight.w400),
@@ -204,20 +242,20 @@ class ModelChip extends ConsumerWidget {
             layoutBuilder: (current, previous) =>
                 Stack(alignment: Alignment.centerLeft, children: [...previous, ?current]),
             child: _ChipLabel(
-              key: ValueKey('$label\u0000$effort'),
+              key: ValueKey('$label\u0000$effectiveEffort'),
               gap: 5,
               // About two letters and an ellipsis; a long name
-              // stops at ten characters' width.
+              // stops at twelve characters' width.
               minTextWidth: em * 2.5,
-              maxTextWidth: em * 10,
+              maxTextWidth: em * 12,
               children: [
-                if (effort != null)
+                if (effectiveEffort != null)
                   Text.rich(
                     TextSpan(
                       children: [
                         TextSpan(text: label),
                         TextSpan(
-                          text: ' · ${effortLabel(effort)}',
+                          text: ' · ${effortLabel(effectiveEffort)}',
                           style: TextStyle(color: theme.colorScheme.onSurfaceVariant, fontWeight: FontWeight.w400),
                         ),
                       ],
@@ -238,10 +276,12 @@ class ModelChip extends ConsumerWidget {
       grouped: grouped,
       onTap: open,
       child: Semantics(
-        label: [
-          l10n.viewModelLabel(label),
-          if (effort != null) l10n.viewModelEffortLabel(effortLabel(effort)),
-        ].join(l10n.viewListSeparator),
+        label: webActive
+            ? label
+            : [
+                l10n.viewModelLabel(baseLabel),
+                if (effort != null) l10n.viewModelEffortLabel(effortLabel(effort)),
+              ].join(l10n.viewListSeparator),
         button: true,
         onTap: open,
         excludeSemantics: true,
@@ -444,11 +484,17 @@ Future<void> showModelSheet(
   required ModelSelection? current,
   required ValueChanged<ModelSelection> onSelected,
   bool confirmSelection = false,
+  bool initialWebPool = false,
 }) {
   return showAppSheet<void>(
     context,
     isScrollControlled: true,
-    builder: (context) => _ModelSheet(current: current, onSelected: onSelected, confirmSelection: confirmSelection),
+    builder: (context) => _ModelSheet(
+      current: current,
+      onSelected: onSelected,
+      confirmSelection: confirmSelection,
+      initialWebPool: initialWebPool,
+    ),
   );
 }
 
@@ -469,19 +515,31 @@ Future<void> showModelSheet(
 ///
 /// 渠道条只是筛选,不改当前选择;打开时停在当前模型所在的渠道。
 class _ModelSheet extends ConsumerStatefulWidget {
-  const _ModelSheet({required this.current, required this.onSelected, required this.confirmSelection});
+  const _ModelSheet({
+    required this.current,
+    required this.onSelected,
+    required this.confirmSelection,
+    this.initialWebPool = false,
+  });
 
   final ModelSelection? current;
   final ValueChanged<ModelSelection> onSelected;
   final bool confirmSelection;
+  final bool initialWebPool;
 
   @override
   ConsumerState<_ModelSheet> createState() => _ModelSheetState();
 }
 
+enum _ModelPoolTab { antigravity, webGemini }
+
 class _ModelSheetState extends ConsumerState<_ModelSheet> {
   late ModelSelection? _selection = widget.current;
   late final Object _scope = ref.read(modelSelectionScopeProvider);
+  late _ModelPoolTab _poolTab = widget.initialWebPool && !widget.confirmSelection
+      ? _ModelPoolTab.webGemini
+      : _ModelPoolTab.antigravity;
+  bool _probedWeb = false;
 
   bool get _active => identical(_scope, ref.read(modelSelectionScopeProvider));
 
@@ -513,7 +571,13 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
       _selection = next;
       _channel = model.provider;
     });
-    if (!widget.confirmSelection) widget.onSelected(next);
+    if (!widget.confirmSelection) {
+      final sid = ref.read(currentSessionProvider);
+      if (ref.read(webGeminiOutsourceProvider.notifier).stateFor(sid).enabled) {
+        unawaited(ref.read(webGeminiOutsourceProvider.notifier).disable(sid));
+      }
+      widget.onSelected(next);
+    }
   }
 
   void _pickEffort(String effort) {
@@ -526,6 +590,10 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
     final next = ModelSelection(provider: current.provider, model: current.model, reasoningEffort: effort);
     setState(() => _selection = next);
     if (widget.confirmSelection) return;
+    final sid = ref.read(currentSessionProvider);
+    if (ref.read(webGeminiOutsourceProvider.notifier).stateFor(sid).enabled) {
+      unawaited(ref.read(webGeminiOutsourceProvider.notifier).disable(sid));
+    }
     widget.onSelected(next);
     _close?.cancel();
     final settle = AppMotion.reduced(context) ? Duration.zero : AppMotion.standard + const Duration(milliseconds: 120);
@@ -589,33 +657,66 @@ class _ModelSheetState extends ConsumerState<_ModelSheet> {
           mainAxisSize: MainAxisSize.min,
           children: [
             SheetTitleBar(catalog == null ? l10n.viewModelSelect : readListHeading(l10n.viewModelSelect, view.status)),
-            body,
-            if (picking && widget.confirmSelection && !isValidModelSelection(catalog, _selection))
+            if (!widget.confirmSelection)
               Padding(
-                padding: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 16, SheetTitleBar.inset, 0),
-                child: Text(l10n.engineNewChatDefaultsSelectionUnavailable),
-              ),
-            if (picking && widget.confirmSelection)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 20, SheetTitleBar.inset, 0),
-                child: FilledButton(
-                  onPressed: !active || view.readOnly || !isValidModelSelection(catalog, _selection)
-                      ? null
-                      : () {
-                          final currentView = ref.read(modelListViewProvider);
-                          if (!_active ||
-                              currentView.readOnly ||
-                              !isValidModelSelection(currentView.value, _selection)) {
-                            return;
-                          }
-                          widget.onSelected(_selection!);
-                          Navigator.of(context).pop();
-                        },
-                  child: Text(l10n.commonSave),
+                padding: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 0, SheetTitleBar.inset, 14),
+                child: SegmentedPill<_ModelPoolTab>(
+                  height: 38,
+                  segments: [
+                    PillSegment(_ModelPoolTab.antigravity, AppLocale.isEnglish ? 'Antigravity Pool' : '反重力池'),
+                    PillSegment(_ModelPoolTab.webGemini, AppLocale.isEnglish ? 'Gemini Web Free' : 'Gemini 网页免费池'),
+                  ],
+                  selected: _poolTab,
+                  onChanged: (tab) {
+                    setState(() => _poolTab = tab);
+                    final sid = ref.read(currentSessionProvider);
+                    if (tab == _ModelPoolTab.webGemini && !_probedWeb) {
+                      _probedWeb = true;
+                      if (sid != null && sid.isNotEmpty) {
+                        unawaited(ref.read(webGeminiOutsourceProvider.notifier).probe(sid));
+                      }
+                    } else if (tab == _ModelPoolTab.antigravity) {
+                      if (ref.read(webGeminiOutsourceProvider.notifier).stateFor(sid).enabled) {
+                        unawaited(ref.read(webGeminiOutsourceProvider.notifier).disable(sid));
+                      }
+                    }
+                  },
                 ),
               ),
-            // 「管理模型 ›」: 设置 › 模型, over the sheet (back returns here).
-            if (picking) ...[const SizedBox(height: 12), const ManageModelsLink()],
+            if (!widget.confirmSelection && _poolTab == _ModelPoolTab.webGemini)
+              WebGeminiPoolPanel(
+                sessionId: ref.watch(currentSessionProvider),
+                onConfirm: () => Navigator.of(context).maybePop(),
+              )
+            else ...[
+              body,
+              if (picking && widget.confirmSelection && !isValidModelSelection(catalog, _selection))
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 16, SheetTitleBar.inset, 0),
+                  child: Text(l10n.engineNewChatDefaultsSelectionUnavailable),
+                ),
+              if (picking && widget.confirmSelection)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 20, SheetTitleBar.inset, 0),
+                  child: FilledButton(
+                    onPressed: !active || view.readOnly || !isValidModelSelection(catalog, _selection)
+                        ? null
+                        : () {
+                            final currentView = ref.read(modelListViewProvider);
+                            if (!_active ||
+                                currentView.readOnly ||
+                                !isValidModelSelection(currentView.value, _selection)) {
+                              return;
+                            }
+                            widget.onSelected(_selection!);
+                            Navigator.of(context).pop();
+                          },
+                    child: Text(l10n.commonSave),
+                  ),
+                ),
+              // 「管理模型 ›」: 设置 › 模型, over the sheet (back returns here).
+              if (picking) ...[const SizedBox(height: 12), const ManageModelsLink()],
+            ],
           ],
         ),
       ),
