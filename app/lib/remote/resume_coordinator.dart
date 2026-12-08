@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../remote/link_status.dart';
+import '../state/chat_state.dart';
 import '../state/connection_epoch.dart';
 import '../state/connection_state.dart';
 import '../state/hosts_state.dart';
@@ -35,13 +36,13 @@ class AppResumeCoordinatorHost extends ConsumerStatefulWidget {
   const AppResumeCoordinatorHost({
     super.key,
     this.shortAwayThreshold = const Duration(seconds: 15),
-    this.shortResumeDelay = const Duration(milliseconds: 250),
-    this.shortProbeTimeout = const Duration(milliseconds: 1800),
-    this.longResumeDelay = const Duration(milliseconds: 400),
-    this.foregroundNetDebounce = const Duration(milliseconds: 800),
-    this.connectingGraceTimeout = const Duration(milliseconds: 1500),
-    this.dnsLookupTimeout = const Duration(milliseconds: 1500),
-    this.dnsRetryDelay = const Duration(milliseconds: 300),
+    this.shortResumeDelay = const Duration(milliseconds: 80),
+    this.shortProbeTimeout = const Duration(milliseconds: 600),
+    this.longResumeDelay = const Duration(milliseconds: 150),
+    this.foregroundNetDebounce = const Duration(milliseconds: 500),
+    this.connectingGraceTimeout = const Duration(milliseconds: 750),
+    this.dnsLookupTimeout = const Duration(milliseconds: 700),
+    this.dnsRetryDelay = const Duration(milliseconds: 120),
     this.lookupHost,
     this.connectivityStream,
   });
@@ -175,8 +176,18 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
     debugPrint(
       '[dsh-resume] short resume (${awayDuration.inMilliseconds}ms away), waiting ${widget.shortResumeDelay.inMilliseconds}ms',
     );
+    // Happy-Eyeballs style non-blocking DNS prewarm so a 600ms probe fallback
+    // hits warm system DNS cache immediately on fast relay switchover.
+    _prewarmRelayDns();
     await Future<void>.delayed(widget.shortResumeDelay);
     await _probeOrHardReset(seq: seq, reason: 'short_resume');
+  }
+
+  void _prewarmRelayDns() {
+    final relayHost = _resolveRelayHost();
+    if (relayHost == null || relayHost.isEmpty) return;
+    final lookup = widget.lookupHost ?? InternetAddress.lookup;
+    unawaited(lookup(relayHost).timeout(widget.dnsLookupTimeout).catchError((_) => const <InternetAddress>[]));
   }
 
   Future<void> _handleLongResume({
@@ -242,15 +253,32 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
     }
 
     try {
-      // Real business RPC probe with hard timeout instead of trusting local socket flags.
+      // Real business RPC probe with 600ms hard timeout instead of trusting local socket flags.
       await liveClient.listSessions().timeout(widget.shortProbeTimeout);
       if (!mounted || seq != _resumeSeq) return;
-      debugPrint('[dsh-resume] $reason: RPC probe succeeded, keeping live connection and refreshing sessions');
+      debugPrint('[dsh-resume] $reason: RPC probe succeeded, keeping live connection and catching up active chat');
       unawaited(ref.read(sessionsProvider.notifier).refresh().catchError((_) {}));
+      _catchUpActiveSession();
     } catch (e) {
       if (!mounted || seq != _resumeSeq) return;
       debugPrint('[dsh-resume] $reason: RPC probe failed ($e), triggering fast soft reboot');
       hardResetConnectionStack(ref, reason: '${reason}_rpc_dead', fastRelay: true);
+    }
+  }
+
+  /// Trigger an in-place delta catch-up (`resync`) for the currently visible chat
+  /// so background-delivered frames (e.g. `acp-report`) appear immediately without
+  /// unmounting the transcript or losing scroll position.
+  void _catchUpActiveSession() {
+    try {
+      final sid = ref.read(currentSessionProvider);
+      if (sid == null || sid.isEmpty) return;
+      final chat = ref.read(chatProvider(sid));
+      if (!chat.resyncing) {
+        unawaited(ref.read(chatProvider(sid).notifier).resync().catchError((_) => false));
+      }
+    } catch (_) {
+      // Best-effort catch-up; ignore if chat provider is unmounted in isolated tests.
     }
   }
 
