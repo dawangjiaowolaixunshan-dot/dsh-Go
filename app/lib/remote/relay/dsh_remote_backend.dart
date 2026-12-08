@@ -29,9 +29,13 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
     remote.RemoteAccount? account,
     this.peerConnector,
     bool direct = true,
+    bool forceRelayOnce = false,
     Future<RemoteNetworkRoute> Function()? resolveNetworkRoute,
     this._loadCompactHistory,
-  }) : account =
+  }) : _configuredDirect = direct,
+       _forceRelayOnce = forceRelayOnce,
+       _resolveRoute = resolveNetworkRoute ?? resolveRemoteNetworkRoute,
+       account =
            account ??
            remote.RemoteAccount(
              secrets: _Secrets(secrets),
@@ -43,17 +47,24 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
              },
              platform: 'dsh-app-android',
              clientVersion: clientVersion,
+             directTimeout: const Duration(milliseconds: 1800),
+             iceServersTimeout: const Duration(milliseconds: 1500),
              onDirectFallback: (_) => debugPrint('[dsh-remote] automatic transport fallback'),
            ) {
-    this.direct = direct;
+    this.direct = direct && !forceRelayOnce;
     if (account == null) {
-      final resolveRoute = resolveNetworkRoute ?? resolveRemoteNetworkRoute;
-      this.account.preferredTransports = () async => transportsForRemoteRoute(await resolveRoute());
+      this.account.preferredTransports = () async {
+        if (_forceRelayOnce) return const [remote.RemoteTransportMode.relay];
+        return transportsForRemoteRoute(await _resolveRoute());
+      };
     }
   }
 
   final remote.RemoteAccount account;
   final Future<bool> Function()? _loadCompactHistory;
+  final Future<RemoteNetworkRoute> Function() _resolveRoute;
+  final bool _configuredDirect;
+  bool _forceRelayOnce;
   final _loggedSessions = Expando<bool>('logged remote network');
 
   /// The WebRTC stack [direct] connections use.
@@ -69,14 +80,12 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
   /// few seconds (network changes and 重试 still connect at once).
   static const _muxOptions = MuxOptions(
     retryCaps: [
-      Duration(milliseconds: 500),
+      Duration(milliseconds: 300),
+      Duration(milliseconds: 600),
       Duration(seconds: 1),
       Duration(seconds: 2),
       Duration(seconds: 4),
       Duration(seconds: 8),
-      Duration(seconds: 15),
-      Duration(seconds: 30),
-      Duration(seconds: 60),
     ],
   );
 
@@ -272,18 +281,32 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
     }
     final loadCompactHistory = _loadCompactHistory;
     if (loadCompactHistory != null) account.compactHistory = await loadCompactHistory();
-    return account.connectHost(
+    final usedFastRelay = _forceRelayOnce;
+    if (usedFastRelay) {
+      debugPrint('[dsh-remote] fast-relay resume mode: skipping WebRTC ICE probe');
+    }
+    final client = await account.connectHost(
       target,
       muxOptions: _muxOptions,
-      timeout: const Duration(seconds: 45),
+      timeout: const Duration(seconds: 25),
       confirmNewHost: (h) async => approves(h.id, h.fingerprint),
       onState: onState == null
           ? null
           : (s) => onState(_state(s.phase), s.failure == null ? null : describe(s.failure!, host.name)),
     );
+    if (usedFastRelay) {
+      _forceRelayOnce = false;
+      direct = _configuredDirect;
+    }
+    return client;
   }, hostName: host.name);
 
-  Future<void> close() => account.close();
+  /// Fire-and-forget safe close: never lets a hung socket or WebRTC dispose
+  /// block a fresh connection generation.
+  Future<void> close() => account
+      .close()
+      .timeout(const Duration(seconds: 2), onTimeout: () {})
+      .catchError((_) {});
 
   // ---------------------------------------------------------------------------
   // Scan-to-pair

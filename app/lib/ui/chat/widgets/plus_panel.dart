@@ -77,6 +77,18 @@ final class NativeToolChoice extends PlusChoice {
   final NativeAction action;
 }
 
+/// A quick slash command chip tapped from the ＋ panel.
+final class SlashCommandChoice extends PlusChoice {
+  const SlashCommandChoice(this.command, {this.sendNow = false});
+  final String command;
+  final bool sendNow;
+}
+
+/// 「网页双子星」: open the Web Gemini outsource picker sheet.
+final class WebGeminiChoice extends PlusChoice {
+  const WebGeminiChoice();
+}
+
 /// The panel's measured geometry; `test/chat/plus_panel_test.dart` checks it.
 abstract final class PlusPanelMetrics {
   /// Panel edge → first / last tile, and → the cards below.
@@ -164,6 +176,8 @@ class _PlusRoot extends ConsumerWidget {
           ),
         ),
         const _PluginTools(),
+        const SizedBox(height: 16),
+        _QuickSlashCommands(hasSession: sessionId != null),
         if (sessionId != null) ...[const SizedBox(height: 16), _ThisChatCard(sessionId: sessionId)],
         if (phoneOn) ...[const SizedBox(height: 24), const _PhoneCard()],
         if (ref.watch(operatingSystemProvider) == 'ohos' &&
@@ -211,6 +225,63 @@ class _PluginTools extends ConsumerWidget {
                   ),
               ],
             ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Quick slash command chips so mobile users never need to type `/` manually.
+class _QuickSlashCommands extends StatelessWidget {
+  const _QuickSlashCommands({required this.hasSession});
+
+  final bool hasSession;
+
+  @override
+  Widget build(BuildContext context) {
+    final isEn = AppLocale.isEnglish;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final commands = <(String label, String command, bool sendNow, IconData icon)>[
+      if (hasSession) (isEn ? 'Compact' : '压缩上下文', '/compact', true, Icons.compress_rounded),
+      (isEn ? 'Plan' : '先出计划', '/plan ', false, Icons.checklist_rounded),
+      (isEn ? 'Goal' : '长跑目标', '/goal ', false, Icons.flag_rounded),
+      if (hasSession) (isEn ? 'Docs (/md)' : '看文档', '/md', true, Icons.article_outlined),
+      (isEn ? 'Effort' : '切思考深度', '/effort ', false, Icons.psychology_rounded),
+      if (hasSession) (isEn ? 'Status' : '查额度状态', '/go-status', true, Icons.speed_rounded),
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: PlusPanelMetrics.side),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 4, bottom: 8),
+            child: Text(
+              isEn ? 'Quick commands' : '快捷指令（免敲斜杠）',
+              style: theme.textTheme.labelMedium?.copyWith(color: scheme.onSurfaceVariant, fontWeight: FontWeight.w600),
+            ),
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ActionChip(
+                avatar: Icon(Icons.auto_awesome_rounded, size: 16, color: scheme.primary),
+                label: Text(isEn ? 'Gemini Web Free' : '网页免费池'),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => Navigator.pop(context, const WebGeminiChoice()),
+              ),
+              for (final (label, cmd, sendNow, icon) in commands)
+                ActionChip(
+                  avatar: Icon(icon, size: 16, color: scheme.primary),
+                  label: Text(label),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => Navigator.pop(context, SlashCommandChoice(cmd, sendNow: sendNow)),
+                ),
+            ],
+          ),
         ],
       ),
     );
