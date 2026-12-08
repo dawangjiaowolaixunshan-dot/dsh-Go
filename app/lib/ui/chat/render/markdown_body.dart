@@ -1136,7 +1136,7 @@ class _ResponsiveMarkdownTableState extends State<_ResponsiveMarkdownTable> {
     final cellPadding = tableStyle?.cellPadding ?? const EdgeInsets.symmetric(horizontal: 8, vertical: 7);
 
     var dataIdx = 0;
-    return ClipRRect(
+    final table = ClipRRect(
       borderRadius: BorderRadius.circular(AppShape.sm),
       child: Table(
         textDirection: widget.config.textDirection,
@@ -1168,6 +1168,11 @@ class _ResponsiveMarkdownTableState extends State<_ResponsiveMarkdownTable> {
             ),
         ],
       ),
+    );
+    if (cols < 6) return table;
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: SizedBox(width: cols * 96.0, child: table),
     );
   }
 

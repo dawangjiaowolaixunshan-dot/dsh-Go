@@ -53,7 +53,10 @@ import '../../shell/golden_harness.dart';
 /// list's spot covers it) or a row that only shows for a moment.
 final Map<SettingsPageId, List<String Function(L10n)>> _unlisted = {
   // 鲸屿 opens a 3D keepsake, not a setting to look up.
-  SettingsPageId.hub: [(l) => l.whaleIslandSettingsEntryTitle],
+  SettingsPageId.hub: [
+    (l) => l.whaleIslandSettingsEntryTitle,
+    (_) => '电脑端更新与重启',
+  ],
   // The author's profiles are links, not settings to look up.
   SettingsPageId.about: [
     (l) => l.whaleIslandSettingsEntryTitle,

@@ -337,6 +337,11 @@ void main() {
         await _pump(tester, reply: _table);
         if (!android) tester.view.resetGestureSettings();
         await tester.pump();
+        final toggle = find.text('切回横表');
+        if (toggle.evaluate().isNotEmpty) {
+          await tester.tap(toggle);
+          await tester.pump();
+        }
         final cell = find.textContaining('column number 0', findRichText: true).first;
         final table = _scrollAround(tester, cell);
         expect(table.maxScrollExtent, greaterThan(100));
