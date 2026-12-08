@@ -226,8 +226,22 @@ Future<void> openWorkspaceLinkPath(
     workspaces: workspaces,
   );
 
-  // Case 1: Outside every known workspace -> offer external folder sheet.
+  // Case 1: Outside every known workspace ->
+  // Known file extensions (especially .apk, docs, media) are allowed directly by
+  // the Host's absolute-path file API; open preview directly instead of blocking
+  // behind the external folder sheet. Only folders / unknown paths show the sheet.
   if (match == null && normalized.startsWith('/')) {
+    if (!trailingSlash && !forceFolderCheck && _looksLikeKnownFileExtension(normalized)) {
+      if (!context.mounted) return;
+      _openArtifact(
+        context,
+        sessionId,
+        normalized,
+        turn: turn,
+        allowSnapshotImage: false,
+      );
+      return;
+    }
     if (!context.mounted) return;
     await showExternalPathSheet(context, path: normalized);
     return;
@@ -293,6 +307,38 @@ void _openArtifact(
       ),
     ),
   );
+}
+
+/// Resolves (or lazily registers) a session scope capable of reading [filePath]
+/// when the active session hits `workspace-file/outside-workspace` / `WORKSPACE_PATH_DENIED`.
+Future<String?> ensureSessionForExternalPath(WidgetRef ref, String filePath, {required String currentSessionId}) async {
+  final client = ref.read(activeConnectionProvider).value?.client;
+  if (client == null) return null;
+  final home = client.mux.generation?.home;
+  final normalized = normalizeWorkspacePath(filePath, home: home);
+  if (!normalized.startsWith('/')) return null;
+
+  final currentRoot = ref.read(workspaceRootProvider(currentSessionId));
+  final sessions = ref.read(sessionsProvider).value ?? const <SessionSummary>[];
+  final workspaces = ref.read(workspacesProvider).workspaces;
+  final match = matchSessionForPath(
+    path: normalized,
+    currentSessionId: currentSessionId,
+    currentRoot: currentRoot,
+    sessions: sessions,
+    workspaces: workspaces,
+  );
+  if (match != null && match.sessionId.isNotEmpty && match.sessionId != currentSessionId) {
+    return match.sessionId;
+  }
+
+  final cut = normalized.lastIndexOf('/');
+  if (cut <= 0) return null;
+  final parentDir = normalized.substring(0, cut);
+  final workspace = await ref.read(workspacesProvider.notifier).add(parentDir);
+  if (workspace.sessionIds.isNotEmpty) return workspace.sessionIds.first;
+  final created = await client.createSession(cwd: workspace.path, workspaceId: workspace.workspaceId);
+  return created.sessionId.isNotEmpty ? created.sessionId : null;
 }
 
 /// Presents actions for a path outside every registered workspace.

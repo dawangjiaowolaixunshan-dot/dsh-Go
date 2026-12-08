@@ -33,7 +33,7 @@ import '../common/capsule_chip.dart';
 import '../common/list_page_row.dart';
 import '../../feel/feel.dart';
 import '../files/file_glyph.dart';
-import '../files/folder_link_router.dart' show openWorkspaceLinkPath;
+import '../files/folder_link_router.dart' show ensureSessionForExternalPath, openWorkspaceLinkPath;
 import '../files/table_view.dart';
 import '../files/workspace_browser.dart' show WorkspaceCardSliver, WorkspaceSearchField;
 import '../session/workspace_files.dart' show formatBytes;
@@ -2170,20 +2170,56 @@ class _ApkPreviewState extends ConsumerState<_ApkPreview> {
       });
       try {
         final path = await _absolute(ref, widget.sessionId, widget.artifact);
-        apkFile = await ref.read(artifactFilesProvider).materialize(
-          widget.sessionId,
-          path,
-          maxBytes: _maxApkBytes,
-          onProgress: (fraction) {
-            if (!mounted) return;
-            setState(() => _progress = fraction?.clamp(0.0, 1.0));
-          },
-        );
+        try {
+          apkFile = await ref.read(artifactFilesProvider).materialize(
+            widget.sessionId,
+            path,
+            maxBytes: _maxApkBytes,
+            onProgress: (fraction) {
+              if (!mounted) return;
+              setState(() => _progress = fraction?.clamp(0.0, 1.0));
+            },
+          );
+        } catch (firstErr) {
+          final code = switch (firstErr) {
+            DshRemoteException(:final code) => code,
+            ArtifactError(:final code) => code,
+            _ => '',
+          };
+          final isOutside = code == 'workspace-file/outside-workspace' ||
+              code == 'WORKSPACE_PATH_DENIED' ||
+              firstErr.toString().contains('outside-workspace') ||
+              firstErr.toString().contains('WORKSPACE_PATH_DENIED');
+          if (!isOutside) rethrow;
+          if (mounted) {
+            setState(() {
+              _status = isEn
+                  ? 'Authorizing cross-workspace folder and retrying...'
+                  : '正在自动授权跨工作区目录并重新拉取安装包…';
+            });
+          }
+          final fallbackSid = await ensureSessionForExternalPath(
+            ref,
+            path.path,
+            currentSessionId: widget.sessionId,
+          );
+          if (fallbackSid == null || fallbackSid.isEmpty) rethrow;
+          apkFile = await ref.read(artifactFilesProvider).materialize(
+            fallbackSid,
+            path,
+            maxBytes: _maxApkBytes,
+            onProgress: (fraction) {
+              if (!mounted) return;
+              setState(() => _progress = fraction?.clamp(0.0, 1.0));
+            },
+          );
+        }
         if (!mounted) return;
         setState(() {
           _downloaded = apkFile;
           _downloading = false;
           _progress = 1.0;
+          _status = null;
         });
       } catch (e) {
         if (!mounted) return;
