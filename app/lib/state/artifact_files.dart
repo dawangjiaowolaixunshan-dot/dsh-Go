@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../l10n/l10n.dart';
+import '../remote/remote_background.dart';
 import 'android_features.dart' show operatingSystemProvider;
 import 'artifacts.dart';
 import 'connection_state.dart';
@@ -391,6 +392,11 @@ class ArtifactFiles {
         }
         await resumeMarker.writeAsString(stat.version);
         var received = startOffset;
+        var lastNotifiedPct = -1;
+        updateRemoteTransferProgress(
+          artifact.name,
+          stat.bytes != null && stat.bytes! > 0 ? ((startOffset * 100) ~/ stat.bytes!).clamp(0, 100) : null,
+        );
         final sink = await resumePart.open(mode: startOffset > 0 ? FileMode.append : FileMode.write);
         try {
           for (var attempt = 0; ; attempt++) {
@@ -407,9 +413,16 @@ class ArtifactFiles {
                   if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
                   await sink.writeFrom(chunk);
                 },
-                onProgress: onProgress == null
-                    ? null
-                    : (got, total) => onProgress(total == null || total == 0 ? null : got / total),
+                onProgress: (got, total) {
+                  if (total != null && total > 0) {
+                    final pct = ((got * 100) ~/ total).clamp(0, 100);
+                    if (pct >= lastNotifiedPct + 5 || pct == 100) {
+                      lastNotifiedPct = pct;
+                      updateRemoteTransferProgress(artifact.name, pct);
+                    }
+                  }
+                  onProgress?.call(total == null || total == 0 ? null : got / total);
+                },
               );
               await sink.flush();
               break;
@@ -436,6 +449,7 @@ class ArtifactFiles {
           }
           rethrow;
         } finally {
+          clearRemoteTransferProgress();
           await sink.close();
         }
         await _serializePublish(dir.path, () async {

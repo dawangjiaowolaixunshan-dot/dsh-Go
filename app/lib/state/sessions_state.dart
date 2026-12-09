@@ -14,6 +14,7 @@ import 'hosts_state.dart';
 import '../runtime/local_paths.dart';
 import 'read_list_cache.dart';
 import 'read_list_identity.dart';
+import 'session_list_disk_cache.dart';
 import 'reply_versions_state.dart';
 import 'settings_state.dart';
 import 'workspaces_state.dart';
@@ -223,7 +224,12 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     _titleReads?.ref = r;
     if (conn == null) {
       _buildRead = null;
-      return r.read(readListCacheProvider).stamp(<SessionSummary>[], null, Object());
+      final cached = !host.isLocal ? await SessionListDiskCache.load(host) : const <SessionSummary>[];
+      if (!r.mounted || seq != _loadSeq) return const [];
+      if (cached.isNotEmpty) {
+        _all = cached.where((s) => !_deleted.contains(s.sessionId)).toList();
+      }
+      return r.read(readListCacheProvider).stamp(cached.isNotEmpty ? _visible() : <SessionSummary>[], null, Object());
     }
     final identity = r.watch(readListIdentityProvider);
     // Only a waiting or sending archive has anything to retire; otherwise a
@@ -295,6 +301,9 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
       // A list already in flight when deletion completed may still contain
       // the old row. Only a server-confirmed deletion adds this host's fence.
       _all = sessions.where((s) => !_deleted.contains(s.sessionId)).toList();
+      if (_host != null && !_host!.isLocal) {
+        unawaited(SessionListDiskCache.save(_host!, _all));
+      }
       final cache = r.read(readListCacheProvider);
       cache.stamp(sessions, identity, client);
       _origin = cache.origin(sessions);

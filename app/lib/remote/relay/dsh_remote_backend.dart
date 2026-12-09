@@ -80,12 +80,12 @@ class DshRemoteRelayBackend implements RelayBackend, RelayNetworkBackend, RelayP
   /// few seconds (network changes and 重试 still connect at once).
   static const _muxOptions = MuxOptions(
     retryCaps: [
-      Duration(milliseconds: 300),
-      Duration(milliseconds: 600),
+      Duration(milliseconds: 200),
+      Duration(milliseconds: 500),
       Duration(seconds: 1),
       Duration(seconds: 2),
       Duration(seconds: 4),
-      Duration(seconds: 8),
+      Duration(seconds: 6),
     ],
   );
 

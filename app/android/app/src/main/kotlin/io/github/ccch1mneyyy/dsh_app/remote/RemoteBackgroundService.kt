@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -21,6 +22,7 @@ import io.github.ccch1mneyyy.dsh_app.runtime.SilentBackgroundAudio
 /** Keeps the existing remote transport active in the background, independently of the local engine. */
 internal class RemoteBackgroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val audio = SilentBackgroundAudio()
     private val location = ApproximateBackgroundLocation(this, ::setLocationForeground, ::refreshLocation)
 
@@ -71,6 +73,7 @@ internal class RemoteBackgroundService : Service() {
 
     private fun enterBackground() {
         acquireWakeLock()
+        acquireWifiLock()
         refreshAudio()
         refreshLocation()
     }
@@ -93,9 +96,48 @@ internal class RemoteBackgroundService : Service() {
     }
 
     private fun releaseResources(resetLocationType: Boolean) {
-        releaseWakeLock()
+        if (transferTitle == null) {
+            releaseWakeLock()
+            releaseWifiLock()
+        }
         audio.stop()
         location.stop(resetForegroundType = resetLocationType)
+    }
+
+    private fun refreshTransferNotification() {
+        if (transferTitle != null) {
+            acquireWakeLock()
+            acquireWifiLock()
+        } else if (visibleHosts > 0) {
+            releaseWakeLock()
+            releaseWifiLock()
+        }
+        runCatching {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(NOTIFICATION_ID, notification())
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        runCatching {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifi.createWifiLock(mode, "$packageName:remote-wifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+        wifiLock = null
     }
 
     private fun acquireWakeLock() {
@@ -118,6 +160,8 @@ internal class RemoteBackgroundService : Service() {
     }
 
     private fun stop() {
+        transferTitle = null
+        transferPercent = -1
         releaseResources(resetLocationType = false)
         if (running === this) running = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -146,13 +190,23 @@ internal class RemoteBackgroundService : Service() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        return Notification.Builder(this, CHANNEL_ID)
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_dsh)
-            .setContentTitle(AppStrings.get(this, R.string.remote_background_channel))
-            .setContentText(AppStrings.get(this, R.string.remote_background_notification))
             .setContentIntent(open)
             .setOngoing(true)
-            .build()
+        val dlTitle = transferTitle
+        if (dlTitle != null) {
+            val pct = transferPercent
+            builder
+                .setContentTitle(if (pct in 0..100) "正在下载 $dlTitle · $pct%" else "正在下载 $dlTitle…")
+                .setContentText("后台保活传输中，切换应用或锁屏不会中断")
+                .setProgress(100, pct.coerceIn(0, 100), pct < 0)
+        } else {
+            builder
+                .setContentTitle(AppStrings.get(this, R.string.remote_background_channel))
+                .setContentText(AppStrings.get(this, R.string.remote_background_notification))
+        }
+        return builder.build()
     }
 
     companion object {
@@ -167,6 +221,24 @@ internal class RemoteBackgroundService : Service() {
         private var visibleHosts = 0
         private var startPending = false
         private var running: RemoteBackgroundService? = null
+        private var transferTitle: String? = null
+        private var transferPercent: Int = -1
+
+        fun updateTransferProgress(context: Context, title: String, percent: Int) {
+            transferTitle = title
+            transferPercent = percent
+            if (running == null && remoteActive) {
+                startIfVisible(context)
+            }
+            running?.refreshTransferNotification()
+        }
+
+        fun clearTransferProgress() {
+            if (transferTitle == null) return
+            transferTitle = null
+            transferPercent = -1
+            running?.refreshTransferNotification()
+        }
 
         fun setRemoteActive(context: Context, active: Boolean) {
             if (remoteActive == active) return

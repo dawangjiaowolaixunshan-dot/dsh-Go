@@ -79,6 +79,19 @@ object DshFlutterEngine {
                             result.success(null)
                         }
                     }
+                    "updateTransferProgress" -> {
+                        val map = call.arguments as? Map<*, *>
+                        val title = map?.get("title") as? String
+                        val percent = (map?.get("percent") as? Number)?.toInt() ?: -1
+                        if (title != null) {
+                            RemoteBackgroundService.updateTransferProgress(appContext, title, percent)
+                        }
+                        result.success(null)
+                    }
+                    "clearTransferProgress" -> {
+                        RemoteBackgroundService.clearTransferProgress()
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             }

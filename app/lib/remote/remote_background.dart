@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -39,6 +40,23 @@ class RemoteBackgroundPreferences extends AsyncNotifier<RemoteBackgroundOptions>
 
 Future<bool> requestRemoteBackgroundLocation() async =>
     await _channel.invokeMethod<bool>('requestRemoteLocation') ?? false;
+
+/// Updates the Android foreground service notification with active large-file
+/// download progress so downloads stay alive when switching apps or locking screen.
+void updateRemoteTransferProgress(String title, int? percent) {
+  if (!Platform.isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) return;
+  unawaited(
+    _channel
+        .invokeMethod<void>('updateTransferProgress', {'title': title, 'percent': percent ?? -1})
+        .catchError((Object _) {}),
+  );
+}
+
+/// Restores the remote background notification once a file download finishes.
+void clearRemoteTransferProgress() {
+  if (!Platform.isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) return;
+  unawaited(_channel.invokeMethod<void>('clearTransferProgress').catchError((Object _) {}));
+}
 
 final _remotePhaseProvider = Provider.autoDispose((ref) {
   final host = ref.watch(activeHostProvider);
