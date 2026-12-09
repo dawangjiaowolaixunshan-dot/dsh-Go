@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:dsh_client/dsh_client.dart' show DshRemoteException;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -17,6 +18,7 @@ import '../../../state/artifact_files.dart';
 import '../../../state/artifacts.dart';
 import '../../common/app_sheet.dart';
 import '../../common/sheet_title_bar.dart';
+import '../../files/folder_link_router.dart' show ensureSessionForExternalPath;
 import '../../session/workspace_files.dart' show formatBytes;
 import '../../settings/settings_widgets.dart' show SettingsTile;
 import '../../share/share_entry.dart' show shareArtifact;
@@ -183,14 +185,40 @@ class _ArtifactTileState extends ConsumerState<ArtifactTile> {
     });
   }
 
+  Future<T> _withExternalScopeFallback<T>(Future<T> Function(String sessionId) action) async {
+    try {
+      return await action(widget.sessionId);
+    } catch (firstErr) {
+      final code = switch (firstErr) {
+        DshRemoteException(:final code) => code,
+        ArtifactError(:final code) => code,
+        _ => '',
+      };
+      final isOutside = code == 'workspace-file/outside-workspace' ||
+          code == 'workspace-file/outside-root' ||
+          code == 'WORKSPACE_PATH_DENIED' ||
+          firstErr.toString().contains('outside-workspace') ||
+          firstErr.toString().contains('outside-root') ||
+          firstErr.toString().contains('WORKSPACE_PATH_DENIED');
+      if (!isOutside) rethrow;
+      final fallbackSid = await ensureSessionForExternalPath(ref, _artifact.path, currentSessionId: widget.sessionId);
+      if (fallbackSid == null || fallbackSid.isEmpty) rethrow;
+      return await action(fallbackSid);
+    }
+  }
+
   Future<void> _open({bool chooser = false}) => _run(_Busy.opening, (files) async {
-    await files.open(widget.sessionId, _artifact, chooser: chooser, onProgress: _onProgress);
+    await _withExternalScopeFallback(
+      (sid) => files.open(sid, _artifact, chooser: chooser, onProgress: _onProgress),
+    );
     return null;
   });
 
   Future<void> _save() => _run(_Busy.saving, (files) async {
     try {
-      final where = await files.saveToDownloads(widget.sessionId, _artifact, onProgress: _onProgress);
+      final where = await _withExternalScopeFallback(
+        (sid) => files.saveToDownloads(sid, _artifact, onProgress: _onProgress),
+      );
       if (savedInChosenPlace(where)) return appL10n.harmonySaved;
       return where.startsWith('Download/')
           ? appL10n.chatSavedToDownloadsPath(where.substring('Download/'.length))

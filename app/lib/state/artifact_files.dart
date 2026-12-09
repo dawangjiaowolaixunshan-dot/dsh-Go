@@ -44,7 +44,12 @@ String artifactErrorText(Object error) {
     ArtifactError(:final code) => code,
     PlatformException(:final code) => code,
     DshRemoteException(:final code) => code,
-    DshTransportException() || DshCarrierLostException() || DshClosedException() => 'offline',
+    DshTransportException() ||
+    DshCarrierLostException() ||
+    DshClosedException() ||
+    SocketException() ||
+    TimeoutException() ||
+    HttpException() => 'offline',
     _ => '',
   };
   return switch (code) {
@@ -52,8 +57,14 @@ String artifactErrorText(Object error) {
     'no_app' => appL10n.stateFileNoApp,
     'permission' => appL10n.stateStoragePermission,
     'workspace-file/too-large' => appL10n.stateFileConnectionLimit,
-    'unsupported' || 'workspace-file/unsupported' || 'workspace-file/not-allowed' => appL10n.stateFileReadUnsupported,
-    'offline' => appL10n.commonEngineUnreachable,
+    'unsupported' ||
+    'workspace-file/unsupported' ||
+    'workspace-file/not-allowed' ||
+    'workspace-file/outside-workspace' ||
+    'workspace-file/outside-root' ||
+    'WORKSPACE_PATH_DENIED' => appL10n.stateFileReadUnsupported,
+    'offline' || 'CONNECTION_FAILED' || 'gateway/timeout' || 'gateway/unavailable' || 'timeout' =>
+      appL10n.commonEngineUnreachable,
     _ => appL10n.commonFailedTryAgain,
   };
 }
@@ -257,15 +268,37 @@ class ArtifactFiles {
         } else {
           if (!conn.client.canReadFileBytes) throw const ArtifactError('unsupported');
           // A new turn reads the Host, not the mutable per-path download cache.
-          await conn.client.readFile(
-            sessionId,
-            artifact.path,
-            maxBytes: limit,
-            onChunk: (chunk) async => append(chunk),
-            onProgress: onProgress == null
-                ? null
-                : (received, total) => onProgress(total == null || total == 0 ? null : received / total),
-          );
+          final client = conn.client;
+          final isDirectHttp = client.carrier is DshHttpCarrier;
+          final windowBytes = isDirectHttp ? fileWindowBytes : relayFileWindowBytes;
+          final prefetch = isDirectHttp ? 4 : 2;
+          for (var attempt = 0; ; attempt++) {
+            try {
+              await client.readFile(
+                sessionId,
+                artifact.path,
+                maxBytes: limit,
+                prefetch: prefetch,
+                startOffset: bytes.length,
+                windowBytes: windowBytes,
+                onChunk: (chunk) async => append(chunk),
+                onProgress: onProgress == null
+                    ? null
+                    : (received, total) => onProgress(total == null || total == 0 ? null : received / total),
+              );
+              break;
+            } catch (e) {
+              if (attempt < _maxSmallFileRetryAttempts && _isRetryableTransferError(e)) {
+                final ready = await _waitForReconnect(client, attempt);
+                if (ready) continue;
+              }
+              if (attempt == 0 && e is DshRemoteException && e.code == 'workspace-file/changed') {
+                bytes.clear();
+                continue;
+              }
+              rethrow;
+            }
+          }
         }
         return bytes.takeBytes();
       },

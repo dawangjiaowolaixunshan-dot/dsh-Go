@@ -192,7 +192,8 @@ extension DshFilesApi on DshClient {
       });
     }
     final resumeOffset = startOffset > 0 ? startOffset : 0;
-    final effectiveWindow = (windowBytes ?? fileWindowBytes).clamp(64 * 1024, fileWindowBytes);
+    final defaultWindow = carrier is DshHttpCarrier ? fileWindowBytes : relayFileWindowBytes;
+    final effectiveWindow = (windowBytes ?? defaultWindow).clamp(64 * 1024, fileWindowBytes);
     onProgress?.call(resumeOffset, total);
     if (total != null && resumeOffset >= total) {
       return resumeOffset;

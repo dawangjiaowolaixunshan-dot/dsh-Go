@@ -392,7 +392,6 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
     final path = _artifact.path;
     final currentRoot = ref.read(workspaceRootProvider(_effectiveSessionId));
     final needsExternalScope =
-        !_artifact.snapshotImage &&
         path.startsWith('/') &&
         (currentRoot == null ||
             currentRoot.isEmpty ||
@@ -1685,8 +1684,19 @@ class _ImagePreviewState extends ConsumerState<_ImagePreview> {
       final size = _bytes ?? widget.artifact.bytes;
       return _ImageViewerFrame.message(
         problem.message ?? [problem.title, if (size != null) formatBytes(size)].join(' · '),
-        actionLabel: problem.fix == _Fix.open ? l10n.commonOpenWith : null,
-        onAction: widget.onOpen,
+        actionLabel: switch (problem.fix) {
+          _Fix.open => l10n.commonOpenWith,
+          _Fix.retry => l10n.commonRetry,
+          _ => null,
+        },
+        onAction: switch (problem.fix) {
+          _Fix.open => widget.onOpen,
+          _Fix.retry => () {
+            setState(() => _error = null);
+            unawaited(_load());
+          },
+          _ => null,
+        },
       );
     }
     return const _Spinner(color: Colors.white70);
