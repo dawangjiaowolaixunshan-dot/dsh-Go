@@ -92,6 +92,45 @@ class ArtifactFiles {
   static final _publishTails = <String, Future<void>>{};
   static final _resumableTails = <String, Future<void>>{};
 
+  static const _maxAutoResumeAttempts = 5;
+  static const _maxSmallFileRetryAttempts = 3;
+
+  static bool _isRetryableTransferError(Object error) {
+    if (error is DshClosedException) return false;
+    if (error is DshTransportException ||
+        error is DshCarrierLostException ||
+        error is SocketException ||
+        error is TimeoutException ||
+        error is HttpException) {
+      return true;
+    }
+    if (error is DshRemoteException) {
+      final code = error.code;
+      return code == 'CONNECTION_FAILED' ||
+          code == 'gateway/timeout' ||
+          code == 'gateway/unavailable' ||
+          code == 'timeout';
+    }
+    return false;
+  }
+
+  static Future<bool> _waitForReconnect(DshClient client, int attempt) async {
+    if (client.mux.state == DshConnectionState.closed) return false;
+    const delaysMs = [600, 1200, 2000, 3000, 4000];
+    final delay = Duration(milliseconds: delaysMs[attempt < delaysMs.length ? attempt : delaysMs.length - 1]);
+    await Future<void>.delayed(delay);
+    if (client.mux.state == DshConnectionState.closed) return false;
+    if (client.mux.state != DshConnectionState.connected) {
+      client.mux.reconnect();
+    }
+    try {
+      await client.mux.ready(timeout: const Duration(seconds: 12));
+      return client.mux.state == DshConnectionState.connected;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<T> _serializeResumable<T>(String dirPath, Future<T> Function() action) {
     final run = (_resumableTails[dirPath] ?? Future<void>.value()).then((_) => action());
     late final Future<void> tail;
@@ -321,23 +360,35 @@ class ArtifactFiles {
         var received = startOffset;
         final sink = await resumePart.open(mode: startOffset > 0 ? FileMode.append : FileMode.write);
         try {
-          await client.readFile(
-            sessionId,
-            artifact.path,
-            maxBytes: maxBytes,
-            prefetch: prefetch,
-            startOffset: startOffset,
-            windowBytes: windowBytes,
-            onChunk: (chunk) async {
-              received += chunk.length;
-              if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
-              await sink.writeFrom(chunk);
-            },
-            onProgress: onProgress == null
-                ? null
-                : (got, total) => onProgress(total == null || total == 0 ? null : got / total),
-          );
-          await sink.flush();
+          for (var attempt = 0; ; attempt++) {
+            try {
+              await client.readFile(
+                sessionId,
+                artifact.path,
+                maxBytes: maxBytes,
+                prefetch: prefetch,
+                startOffset: received,
+                windowBytes: windowBytes,
+                onChunk: (chunk) async {
+                  received += chunk.length;
+                  if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
+                  await sink.writeFrom(chunk);
+                },
+                onProgress: onProgress == null
+                    ? null
+                    : (got, total) => onProgress(total == null || total == 0 ? null : got / total),
+              );
+              await sink.flush();
+              break;
+            } catch (e) {
+              await sink.flush().catchError((_) => sink);
+              if (attempt < _maxAutoResumeAttempts && _isRetryableTransferError(e)) {
+                final ready = await _waitForReconnect(client, attempt);
+                if (ready) continue;
+              }
+              rethrow;
+            }
+          }
         } catch (e) {
           // Only discard partial bytes if the file itself changed or exceeded limits;
           // on transport drops keep `.resume.part` so the next tap continues seamlessly.
@@ -371,22 +422,35 @@ class ArtifactFiles {
     try {
       final sink = await part.open(mode: FileMode.write);
       try {
-        await client.readFile(
-          sessionId,
-          artifact.path,
-          maxBytes: maxBytes,
-          prefetch: prefetch,
-          windowBytes: windowBytes,
-          onChunk: (chunk) async {
-            received += chunk.length;
-            if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
-            await sink.writeFrom(chunk);
-          },
-          onProgress: onProgress == null
-              ? null
-              : (received, total) => onProgress(total == null || total == 0 ? null : received / total),
-        );
-        if (sessionCopy) await sink.flush();
+        for (var attempt = 0; ; attempt++) {
+          try {
+            await client.readFile(
+              sessionId,
+              artifact.path,
+              maxBytes: maxBytes,
+              prefetch: prefetch,
+              startOffset: received,
+              windowBytes: windowBytes,
+              onChunk: (chunk) async {
+                received += chunk.length;
+                if (received > maxBytes) throw const ArtifactError('workspace-file/too-large');
+                await sink.writeFrom(chunk);
+              },
+              onProgress: onProgress == null
+                  ? null
+                  : (received, total) => onProgress(total == null || total == 0 ? null : received / total),
+            );
+            if (sessionCopy) await sink.flush();
+            break;
+          } catch (e) {
+            await sink.flush().catchError((_) => sink);
+            if (attempt < _maxSmallFileRetryAttempts && _isRetryableTransferError(e)) {
+              final ready = await _waitForReconnect(client, attempt);
+              if (ready) continue;
+            }
+            rethrow;
+          }
+        }
       } finally {
         await sink.close();
       }

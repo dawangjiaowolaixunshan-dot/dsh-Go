@@ -53,7 +53,7 @@ const int fileWindowBytes = 2 * 1024 * 1024;
 
 /// Gentle byte window size for paged reads over remote Relay/WebRTC tunnels so
 /// large file frames never starve control heartbeats (head-of-line blocking).
-const int relayFileWindowBytes = 512 * 1024;
+const int relayFileWindowBytes = 256 * 1024;
 
 const Duration _deniedPathCacheTtl = Duration(seconds: 60);
 const int _deniedPathCacheMaxEntries = 256;
@@ -211,7 +211,7 @@ extension DshFilesApi on DshClient {
     // Files > 24 MiB stay on streaming windows so memory stays bounded and progress
     // updates smoothly without OOM risk.
     const maxWholeHttpBytes = 24 * 1024 * 1024;
-    final directCarrier = this.carrier;
+    final directCarrier = carrier;
     if (resumeOffset == 0 &&
         directCarrier is DshHttpCarrier &&
         total != null &&
