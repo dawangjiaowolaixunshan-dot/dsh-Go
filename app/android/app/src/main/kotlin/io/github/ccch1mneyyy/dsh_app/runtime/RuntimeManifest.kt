@@ -33,7 +33,20 @@ data class RuntimeManifest(
         const val ASSET_DIR = "runtime"
 
         fun load(context: Context): RuntimeManifest {
-            val text = context.assets.open("$ASSET_DIR/manifest.json").bufferedReader().use { it.readText() }
+            val text = try {
+                context.assets.open("$ASSET_DIR/manifest.json").bufferedReader().use { it.readText() }
+            } catch (_: java.io.FileNotFoundException) {
+                return RuntimeManifest(
+                    runtimeVersion = "remote-only",
+                    abi = "",
+                    archives = emptyList(),
+                    dshVersion = "",
+                    nodeVersion = "",
+                    launchArgv = emptyList(),
+                    launchEnv = emptyMap(),
+                    raw = JSONObject().put("remoteOnly", true),
+                )
+            }
             return fromJson(JSONObject(text))
         }
 
