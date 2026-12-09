@@ -24,6 +24,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'errors.dart';
+import 'files_api.dart';
 import 'json.dart';
 import 'session_api.dart';
 
@@ -204,12 +205,18 @@ extension DshWorkspaceApi on DshClient {
   /// `workspace-file/too-large` when the page would pass 2 MiB (one very long
   /// line is enough).
   Future<DshWorkspaceText> readWorkspaceText(String sessionId, String path, {int offset = 1, int limit = 500}) async {
-    final value = await rpc.call('workspaceFiles/read', {
-      'workspaceFileScopeId': sessionId,
-      'path': path,
-      'range': {'offset': offset, 'limit': limit.clamp(1, workspaceMaxPageLines)},
-    });
-    return DshWorkspaceText.fromJson(value, offset: offset);
+    checkDeniedWorkspacePath(this, sessionId, path);
+    try {
+      final value = await rpc.call('workspaceFiles/read', {
+        'workspaceFileScopeId': sessionId,
+        'path': path,
+        'range': {'offset': offset, 'limit': limit.clamp(1, workspaceMaxPageLines)},
+      });
+      return DshWorkspaceText.fromJson(value, offset: offset);
+    } on DshRemoteException catch (error) {
+      rememberDeniedWorkspacePath(this, sessionId, path, error);
+      rethrow;
+    }
   }
 
   /// `workspaceFiles/readBytes` with a byte window ([length] at most the

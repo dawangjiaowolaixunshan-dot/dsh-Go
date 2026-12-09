@@ -55,12 +55,92 @@ const int fileWindowBytes = 2 * 1024 * 1024;
 /// large file frames never starve control heartbeats (head-of-line blocking).
 const int relayFileWindowBytes = 512 * 1024;
 
+const Duration _deniedPathCacheTtl = Duration(seconds: 60);
+const int _deniedPathCacheMaxEntries = 256;
+
+final class _DeniedPathEntry {
+  const _DeniedPathEntry(this.error, this.expiresAt);
+  final DshRemoteException error;
+  final DateTime expiresAt;
+}
+
+final Expando<LinkedHashMap<String, _DeniedPathEntry>> _deniedPathCache =
+    Expando<LinkedHashMap<String, _DeniedPathEntry>>('dshDeniedPathCache');
+
+final Expando<Map<String, Future<DshFileStat>>> _inflightStatCalls =
+    Expando<Map<String, Future<DshFileStat>>>('dshInflightStatCalls');
+
+/// Returns true when the Host refused a workspace path as outside-root / denied.
+bool isWorkspacePathDeniedError(DshRemoteException error) {
+  final code = error.code;
+  if (code == 'WORKSPACE_PATH_DENIED' ||
+      code == 'workspace-file/not-allowed' ||
+      code == 'workspace-file/outside-root') {
+    return true;
+  }
+  final reason = asString(error.details['reason']);
+  if (reason == 'outside-root') return true;
+  final msg = error.message.toLowerCase();
+  return msg.contains('outside-root') || msg.contains('outside root') || msg.contains('workspace_path_denied');
+}
+
+/// Throws the cached [DshRemoteException] if `(sessionId, path)` was recently
+/// refused with `WORKSPACE_PATH_DENIED` / `outside-root` on this client.
+void checkDeniedWorkspacePath(DshClient client, String sessionId, String path) {
+  final map = _deniedPathCache[client];
+  if (map == null || map.isEmpty) return;
+  final key = '$sessionId\x00$path';
+  final entry = map[key];
+  if (entry == null) return;
+  if (DateTime.now().isBefore(entry.expiresAt)) {
+    throw entry.error;
+  }
+  map.remove(key);
+}
+
+/// Caches a non-retryable workspace path denial on [client] for 60 seconds so
+/// repeated list/chat refreshes do not flood the relay tunnel with doomed RPCs.
+void rememberDeniedWorkspacePath(DshClient client, String sessionId, String path, DshRemoteException error) {
+  if (!isWorkspacePathDeniedError(error)) return;
+  final map = _deniedPathCache[client] ??= LinkedHashMap<String, _DeniedPathEntry>();
+  final key = '$sessionId\x00$path';
+  map.remove(key);
+  map[key] = _DeniedPathEntry(error, DateTime.now().add(_deniedPathCacheTtl));
+  while (map.length > _deniedPathCacheMaxEntries) {
+    map.remove(map.keys.first);
+  }
+}
+
 extension DshFilesApi on DshClient {
   /// `workspaceFiles/stat`: [path] absolute or relative to the Session's
   /// working directory; files outside the workspace are allowed.
-  Future<DshFileStat> statFile(String sessionId, String path) async {
-    final value = await rpc.call('workspaceFiles/stat', {'workspaceFileScopeId': sessionId, 'path': path});
-    return DshFileStat.fromJson(value);
+  ///
+  /// Deduplicates concurrent in-flight calls for the same `(sessionId, path)`
+  /// and negatively caches `outside-root` / `WORKSPACE_PATH_DENIED` errors
+  /// for 60s to prevent flooding the remote tunnel.
+  Future<DshFileStat> statFile(String sessionId, String path) {
+    checkDeniedWorkspacePath(this, sessionId, path);
+    final inflight = _inflightStatCalls[this] ??= <String, Future<DshFileStat>>{};
+    final key = '$sessionId\x00$path';
+    final existing = inflight[key];
+    if (existing != null) return existing;
+
+    late final Future<DshFileStat> future;
+    future = () async {
+      try {
+        final value = await rpc.call('workspaceFiles/stat', {'workspaceFileScopeId': sessionId, 'path': path});
+        return DshFileStat.fromJson(value);
+      } on DshRemoteException catch (error) {
+        rememberDeniedWorkspacePath(this, sessionId, path, error);
+        rethrow;
+      } finally {
+        if (identical(inflight[key], future)) {
+          unawaited(inflight.remove(key));
+        }
+      }
+    }();
+    inflight[key] = future;
+    return future;
   }
 
   /// Whether [url] is served by this client's own engine, over HTTP.

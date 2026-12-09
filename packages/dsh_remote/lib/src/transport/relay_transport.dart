@@ -205,6 +205,7 @@ class RelayTransport implements LeaseAwareTransport {
   // reauthorize the original tunnel. A failed recovery closes this lifetime.
   bool _controlReady = false;
   int _controlGeneration = 0;
+  int _controlRecoveryAttempt = 0;
   bool _authRecoveryAttempted = false;
   // One timer: either jitter before dialing or the deadline until hello.ack.
   Timer? _recoveryTimer;
@@ -435,6 +436,7 @@ class RelayTransport implements LeaseAwareTransport {
           }
         }
         _controlReady = true;
+        _controlRecoveryAttempt = 0;
         _watchdog = Timer.periodic(heartbeatInterval, (_) => checkControlHealth());
         if (lease != null) {
           // The hello deadline is independent of the lease ack window.
@@ -747,9 +749,16 @@ class RelayTransport implements LeaseAwareTransport {
     _lease!.controlLost();
     _recoveryTimer?.cancel();
     unawaited(socket?.close().catchError((Object _) {}));
-    // Current AdaptiveTransport uses full jitter [0,15s] for every attempt,
-    // including server shutdown; the confirmed lease is the total retry bound.
-    _recoveryTimer = Timer(Duration(milliseconds: (math.Random().nextDouble() * 15000).floor()), () {
+    // Fast first recovery (200-800ms) with exponential backoff (capped below 15s)
+    // so transient control socket drops recover well before the Host control lease expires.
+    const backoffCapsMs = [800, 1800, 3500, 7000, 12000];
+    final attempt = _controlRecoveryAttempt;
+    _controlRecoveryAttempt++;
+    final capMs = backoffCapsMs[math.min(attempt, backoffCapsMs.length - 1)];
+    final delayMs = attempt == 0
+        ? 200 + (math.Random().nextDouble() * (capMs - 200)).floor()
+        : (math.Random().nextDouble() * capMs).floor();
+    _recoveryTimer = Timer(Duration(milliseconds: delayMs), () {
       _recoveryTimer = null;
       unawaited(_reopenControl(forceRefresh: forceRefresh));
     });

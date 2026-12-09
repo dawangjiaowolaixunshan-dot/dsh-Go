@@ -38,12 +38,12 @@ class AppResumeCoordinatorHost extends ConsumerStatefulWidget {
     super.key,
     this.shortAwayThreshold = const Duration(seconds: 15),
     this.shortResumeDelay = const Duration(milliseconds: 50),
-    this.shortProbeTimeout = const Duration(milliseconds: 2000),
-    this.longProbeTimeout = const Duration(milliseconds: 1200),
+    this.shortProbeTimeout = const Duration(milliseconds: 3000),
+    this.longProbeTimeout = const Duration(milliseconds: 3500),
     this.longResumeDelay = const Duration(milliseconds: 80),
     this.foregroundNetDebounce = const Duration(milliseconds: 600),
-    this.connectingGraceTimeout = const Duration(milliseconds: 1500),
-    this.dnsLookupTimeout = const Duration(milliseconds: 1200),
+    this.connectingGraceTimeout = const Duration(milliseconds: 4000),
+    this.dnsLookupTimeout = const Duration(milliseconds: 2000),
     this.dnsRetryDelay = const Duration(milliseconds: 200),
     this.lookupHost,
     this.connectivityStream,
@@ -202,7 +202,8 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
       seq: seq,
       reason: 'short_resume',
       probeTimeout: widget.shortProbeTimeout,
-      catchUpChat: awayDuration >= const Duration(seconds: 3),
+      catchUpChat: false,
+      refreshSessions: false,
     );
   }
 
@@ -231,7 +232,7 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
       reason: reason,
       waitDns: networkChanged,
       probeTimeout: widget.longProbeTimeout,
-      catchUpChat: true,
+      catchUpChat: networkChanged || awayDuration >= const Duration(seconds: 30),
     );
   }
 
@@ -264,6 +265,7 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
     required String reason,
     Duration? probeTimeout,
     bool catchUpChat = false,
+    bool refreshSessions = true,
   }) async {
     if (!mounted || seq != _resumeSeq) return;
     final host = ref.read(activeHostProvider);
@@ -308,7 +310,9 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
       await liveClient.listSessions().timeout(timeout);
       if (!mounted || seq != _resumeSeq) return;
       debugPrint('[dsh-resume] $reason: RPC probe succeeded, keeping live connection and catching up active chat');
-      unawaited(ref.read(sessionsProvider.notifier).refresh().catchError((_) {}));
+      if (refreshSessions) {
+        unawaited(ref.read(sessionsProvider.notifier).refresh().catchError((_) {}));
+      }
       _catchUpActiveSession(forceOnLive: catchUpChat);
     } catch (e) {
       if (!mounted || seq != _resumeSeq) return;
@@ -325,7 +329,7 @@ class _AppResumeCoordinatorHostState extends ConsumerState<AppResumeCoordinatorH
       final sid = ref.read(currentSessionProvider);
       if (sid == null || sid.isEmpty) return;
       final chat = ref.read(chatProvider(sid));
-      if ((forceOnLive || chat.streamLost || !chat.controlReady) && !chat.resyncing) {
+      if ((forceOnLive || chat.streamLost || !chat.controlReady) && !chat.resyncing && !chat.syncing) {
         unawaited(ref.read(chatProvider(sid).notifier).resync().catchError((_) => false));
       }
     } catch (_) {
