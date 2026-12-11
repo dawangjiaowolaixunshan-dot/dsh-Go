@@ -53,12 +53,18 @@ import 'usage_upgrade_notice.dart';
 /// - Runtime ready but nothing to talk to (no DeepSeek key, no custom provider
 ///   on the local engine), and the user never chose "稍后设置" → key entry.
 /// - Otherwise → home (`null`).
+/// True when compiled with `--dart-define=DSH_REMOTE_ONLY=true` (slim APK
+/// without the ~148 MB bundled Linux rootfs; launches straight into remote mode).
+const bool kDshRemoteOnlyBuild = bool.fromEnvironment('DSH_REMOTE_ONLY');
+
 OnboardingStep? initialOnboardingStep({
   required RuntimeStatus status,
   required bool hasApiKey,
   required OnboardingPrefs prefs,
   bool hasCustomProvider = false,
+  bool remoteOnly = kDshRemoteOnlyBuild,
 }) {
+  if (remoteOnly) return null;
   final installedCurrent = status.installedVersion != null && status.installedVersion == status.bundledVersion;
   final needsRuntime = switch (status.phase) {
     RuntimePhase.notInstalled || RuntimePhase.installing => true,
@@ -321,6 +327,7 @@ class _RootGateState extends ConsumerState<RootGate> {
   void _maybeAutoStart() {
     if (_autoStartDone) return;
     _autoStartDone = true;
+    if (kDshRemoteOnlyBuild) return;
     final settings = ref.read(settingsProvider);
     if (!settings.autoStartLocal) return;
     final status = ref.read(localRuntimeProvider).status;

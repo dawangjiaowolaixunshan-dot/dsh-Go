@@ -139,6 +139,27 @@ void main() {
         OnboardingStep.runtime,
       );
     });
+
+    test('remote-only slim builds bypass local runtime and API key onboarding', () {
+      expect(
+        initialOnboardingStep(
+          status: _status(RuntimePhase.notInstalled),
+          hasApiKey: false,
+          prefs: fresh,
+          remoteOnly: true,
+        ),
+        isNull,
+      );
+      expect(
+        initialOnboardingStep(
+          status: _status(RuntimePhase.error),
+          hasApiKey: false,
+          prefs: seen,
+          remoteOnly: true,
+        ),
+        isNull,
+      );
+    });
   });
 
   group('API key helpers', () {
