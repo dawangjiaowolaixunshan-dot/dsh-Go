@@ -309,18 +309,40 @@ void _openArtifact(
   );
 }
 
-/// Resolves (or lazily registers) a session scope capable of reading [filePath]
-/// when the active session hits `workspace-file/outside-workspace` / `WORKSPACE_PATH_DENIED`.
-Future<String?> ensureSessionForExternalPath(WidgetRef ref, String filePath, {required String currentSessionId}) async {
-  final client = ref.read(activeConnectionProvider).value?.client;
-  if (client == null) return null;
-  final home = client.mux.generation?.home;
+class _ExternalReadScopeCache {
+  final Map<String, String> sessionByDir = <String, String>{};
+  final Map<String, Future<String?>> inflightByDir = <String, Future<String?>>{};
+}
+
+// Per-connection cache of ephemeral standalone sessions created solely to read
+// files outside registered workspaces without mutating the sidebar workspace list.
+final Expando<_ExternalReadScopeCache> _externalScopeCaches = Expando<_ExternalReadScopeCache>(
+  'dshExternalReadScopeCache',
+);
+
+/// Resolves a session scope capable of reading [filePath] when the active
+/// session hits `outside-root`, without registering new sidebar workspaces.
+///
+/// Order:
+/// 1. Borrow an existing registered workspace/session covering [filePath].
+/// 2. Reuse a cached standalone read session for the same/ancestor directory on
+///    the same connection ([cacheKey]), coalescing concurrent requests.
+/// 3. Create one standalone session scoped directly to [filePath]'s parent
+///    directory via [createStandaloneSession].
+@visibleForTesting
+Future<String?> resolveExternalReadSession({
+  required Object cacheKey,
+  required String filePath,
+  required String currentSessionId,
+  String? currentRoot,
+  String? home,
+  required List<SessionSummary> sessions,
+  required List<Workspace> workspaces,
+  required Future<String?> Function(String parentDir) createStandaloneSession,
+}) async {
   final normalized = normalizeWorkspacePath(filePath, home: home);
   if (!normalized.startsWith('/')) return null;
 
-  final currentRoot = ref.read(workspaceRootProvider(currentSessionId));
-  final sessions = ref.read(sessionsProvider).value ?? const <SessionSummary>[];
-  final workspaces = ref.read(workspacesProvider).workspaces;
   final match = matchSessionForPath(
     path: normalized,
     currentSessionId: currentSessionId,
@@ -332,23 +354,69 @@ Future<String?> ensureSessionForExternalPath(WidgetRef ref, String filePath, {re
     return match.sessionId;
   }
 
+  final cache = _externalScopeCaches[cacheKey] ??= _ExternalReadScopeCache();
+  String? cachedSid;
+  var bestLen = -1;
+  for (final entry in cache.sessionByDir.entries) {
+    if (entry.value.isEmpty || entry.value == currentSessionId) continue;
+    if (relativePathWithin(entry.key, normalized) != null && entry.key.length > bestLen) {
+      bestLen = entry.key.length;
+      cachedSid = entry.value;
+    }
+  }
+  if (cachedSid != null) return cachedSid;
+
   final cut = normalized.lastIndexOf('/');
   if (cut <= 0) return null;
   final parentDir = normalized.substring(0, cut);
-  try {
-    final workspace = await ref.read(workspacesProvider.notifier).add(parentDir);
-    if (workspace.sessionIds.isNotEmpty) return workspace.sessionIds.first;
-    final created = await client.createSession(cwd: workspace.path, workspaceId: workspace.workspaceId);
-    if (created.sessionId.isNotEmpty) return created.sessionId;
-  } catch (_) {
-    // Fall back to creating a standalone session scoped directly to parentDir.
-  }
-  try {
-    final created = await client.createSession(cwd: parentDir);
-    return created.sessionId.isNotEmpty ? created.sessionId : null;
-  } catch (_) {
-    return null;
-  }
+
+  final existingInflight = cache.inflightByDir[parentDir];
+  if (existingInflight != null) return existingInflight;
+
+  final pending = () async {
+    try {
+      final sid = await createStandaloneSession(parentDir);
+      if (sid != null && sid.isNotEmpty) {
+        cache.sessionByDir[parentDir] = sid;
+        return sid;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    } finally {
+      cache.inflightByDir.remove(parentDir);
+    }
+  }();
+  cache.inflightByDir[parentDir] = pending;
+  return pending;
+}
+
+/// Resolves (or lazily creates) an invisible standalone session scope capable
+/// of reading [filePath] when the active session hits
+/// `workspace-file/outside-workspace` / `WORKSPACE_PATH_DENIED`.
+/// Never registers [filePath]'s parent directory into the sidebar workspaces.
+Future<String?> ensureSessionForExternalPath(WidgetRef ref, String filePath, {required String currentSessionId}) async {
+  final conn = ref.read(activeConnectionProvider).value;
+  if (conn == null || conn.isLocal) return null;
+  final client = conn.client;
+  final home = client.mux.generation?.home;
+  final currentRoot = ref.read(workspaceRootProvider(currentSessionId));
+  final sessions = ref.read(sessionsProvider).value ?? const <SessionSummary>[];
+  final workspaces = ref.read(workspacesProvider).workspaces;
+
+  return resolveExternalReadSession(
+    cacheKey: client,
+    filePath: filePath,
+    currentSessionId: currentSessionId,
+    currentRoot: currentRoot,
+    home: home,
+    sessions: sessions,
+    workspaces: workspaces,
+    createStandaloneSession: (parentDir) async {
+      final created = await client.createSession(cwd: parentDir);
+      return created.sessionId.isNotEmpty ? created.sessionId : null;
+    },
+  );
 }
 
 /// Presents actions for a path outside every registered workspace.
@@ -413,7 +481,7 @@ class _ExternalPathSheetState extends ConsumerState<_ExternalPathSheet> {
       final workspace = await ref.read(workspacesProvider.notifier).add(targetDir);
       String? sessionId = workspace.sessionIds.isNotEmpty ? workspace.sessionIds.first : null;
       if (sessionId == null) {
-        final created = await client.createSession(cwd: workspace.path, workspaceId: workspace.workspaceId);
+        final created = await createSessionInWorkspace(client, workspace.workspaceId, cwd: workspace.path);
         sessionId = created.sessionId;
       }
       if (!mounted) return;

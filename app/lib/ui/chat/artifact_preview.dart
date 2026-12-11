@@ -390,12 +390,18 @@ class _ArtifactPreviewPageState extends ConsumerState<ArtifactPreviewPage> {
   Future<void> _ensureScopeAndFollow() async {
     final epoch = _selectionEpoch;
     final path = _artifact.path;
+    final conn = ref.read(artifactFilesProvider).connection;
+    final isRemote = conn != null && !conn.isLocal;
     final currentRoot = ref.read(workspaceRootProvider(_effectiveSessionId));
+    final rootPrefix = currentRoot != null && currentRoot.isNotEmpty
+        ? (currentRoot.endsWith('/') ? currentRoot : '$currentRoot/')
+        : null;
     final needsExternalScope =
+        isRemote &&
         path.startsWith('/') &&
-        (currentRoot == null ||
-            currentRoot.isEmpty ||
-            (path != currentRoot && !path.startsWith('${currentRoot.endsWith('/') ? currentRoot : '$currentRoot/'}')));
+        rootPrefix != null &&
+        path != currentRoot &&
+        !path.startsWith(rootPrefix);
     if (needsExternalScope) {
       if (mounted) setState(() => _resolvingScope = true);
       try {
@@ -2259,8 +2265,10 @@ class _ApkPreviewState extends ConsumerState<_ApkPreview> {
             _ => '',
           };
           final isOutside = code == 'workspace-file/outside-workspace' ||
+              code == 'workspace-file/outside-root' ||
               code == 'WORKSPACE_PATH_DENIED' ||
               firstErr.toString().contains('outside-workspace') ||
+              firstErr.toString().contains('outside-root') ||
               firstErr.toString().contains('WORKSPACE_PATH_DENIED');
           if (!isOutside) rethrow;
           if (mounted) {
