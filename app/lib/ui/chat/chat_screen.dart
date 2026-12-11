@@ -129,6 +129,7 @@ import 'widgets/attachments.dart';
 import 'widgets/notice_row.dart';
 import 'widgets/permission_pill.dart';
 import 'widgets/plus_panel.dart';
+import 'widgets/quota_ring_badge.dart';
 import 'widgets/quote_chip.dart';
 import 'widgets/read_only_bar.dart';
 import 'widgets/phone_skill_banner.dart';
@@ -2708,11 +2709,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                                   labels: frameLabels(generate, generateModel, _drafts.length),
                                                 ),
                                         ),
-                                        accessory: sessionId == null || contextFraction == null
+                                        accessory: (sessionId == null || contextFraction == null) &&
+                                                ref.watch(activeQuotaSnapshotProvider) == null
                                             ? null
-                                            : ContextRing(
-                                                fraction: contextFraction,
-                                                onTap: () => _openUsage(sessionId, chat?.model),
+                                            : Builder(
+                                                builder: (_) {
+                                                  final hasContext = sessionId != null && contextFraction != null;
+                                                  final hasQuota = ref.watch(activeQuotaSnapshotProvider) != null;
+                                                  return Row(
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      if (hasQuota) const QuotaRingBadge(),
+                                                      if (hasContext)
+                                                        ContextRing(
+                                                          fraction: contextFraction,
+                                                          onTap: () => _openUsage(sessionId, chat?.model),
+                                                        ),
+                                                    ],
+                                                  );
+                                                },
                                               ),
                                       ),
                                     ),
