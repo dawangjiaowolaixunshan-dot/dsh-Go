@@ -123,7 +123,7 @@ void main() {
         ),
       );
 
-      Future<(int, int)> samplePixel(bool blurOn) async {
+      Future<(int, int, int)> samplePixels(bool blurOn) async {
         await tester.pumpWidget(stripeScene(blurOn: blurOn));
         await tester.pump();
         final boundary = shotKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
@@ -131,23 +131,33 @@ void main() {
           final image = await boundary.toImage();
           try {
             final bytes = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
-            // Sample just inside black stripe #6 (x = width/2 + 2) right next to white stripe #5, near top edge (y=6).
+            // Sample just inside black stripe #6 (x = width/2 + 2) right next to white stripe #5:
+            // inner edge (y=6, strongest blur) and outer clear edge (y=56, should stay near-sharp).
             final x = (image.width ~/ 2) + 2;
-            final idx = (6 * image.width + x) * 4;
-            return (bytes.getUint8(idx), bytes.getUint8(idx + 3));
+            final innerIdx = (6 * image.width + x) * 4;
+            final outerIdx = (56 * image.width + x) * 4;
+            return (bytes.getUint8(innerIdx), bytes.getUint8(outerIdx), bytes.getUint8(innerIdx + 3));
           } finally {
             image.dispose();
           }
         }))!;
       }
 
-      final (sharpRed, sharpAlpha) = await samplePixel(false);
-      final (blurredRed, blurredAlpha) = await samplePixel(true);
+      final (sharpInner, sharpOuter, sharpAlpha) = await samplePixels(false);
+      final (blurredInner, blurredOuter, blurredAlpha) = await samplePixels(true);
       expect(sharpAlpha, 255, reason: 'backdrop stripe must paint opaque pixels');
       expect(blurredAlpha, 255);
-      expect(sharpRed, 0, reason: 'disabled blur leaves black stripe pure black');
-      expect(blurredRed, greaterThan(20), reason: 'active ProgressiveBlur must soften backdrop pixels');
-      expect(blurredRed, lessThan(235));
+      expect(sharpInner, 0, reason: 'disabled blur leaves black stripe pure black');
+      expect(sharpOuter, 0);
+      expect(blurredInner, greaterThan(20), reason: 'inner progressive edge must strongly soften backdrop pixels');
+      expect(blurredInner, lessThan(235));
+      expect(
+        blurredOuter,
+        lessThan(18),
+        reason: 'outer progressive edge must ease in softly from near-zero without an abrupt blur cliff',
+      );
+      expect(blurredInner, greaterThan(blurredOuter + 15));
+      expect(ProgressiveBlur.layerSigma(0, 7, 8), lessThan(0.15));
     });
 
     testWidgets('degrades to zero BackdropFilter across all gate conditions', (tester) async {
@@ -212,7 +222,7 @@ void main() {
         ),
       );
       expect(find.byType(ProgressiveBlur), findsNWidgets(2));
-      expect(find.byType(BackdropFilter), findsNWidgets(8));
+      expect(find.byType(BackdropFilter), findsNWidgets(14));
 
       // Default progressiveBlur: false keeps zero BackdropFilter.
       await tester.pumpWidget(
@@ -231,6 +241,65 @@ void main() {
         ),
       );
       expect(find.byType(BackdropFilter), findsNothing);
+    });
+
+    testWidgets('BackdropVeil leaves zero 1px seam at fractional feather boundary over a wallpaper image', (
+      tester,
+    ) async {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      // Mid-tone grey wallpaper background where a 1px dark seam stands out clearly.
+      canvas.drawRect(const Rect.fromLTWH(0, 0, 120, 300), Paint()..color = const Color(0xFF90949C));
+      final picture = recorder.endRecording();
+      final image = await tester.runAsync(() => picture.toImage(120, 300));
+      picture.dispose();
+      addTearDown(() => image?.dispose());
+
+      final solid = ValueNotifier<double>(64.37);
+      addTearDown(solid.dispose);
+      final boundaryKey = GlobalKey();
+
+      await tester.pumpWidget(
+        _harness(
+          child: Center(
+            child: RepaintBoundary(
+              key: boundaryKey,
+              child: SizedBox(
+                width: 120,
+                height: 300,
+                child: AppBackdrop(
+                  picture: BackdropPicture(image: image),
+                  child: BackdropVeil(solidHeight: solid, feather: 20),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final bytes = await tester.runAsync(() async {
+        final boundary = boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+        final snap = await boundary.toImage(pixelRatio: 2.625);
+        try {
+          return (await snap.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+        } finally {
+          snap.dispose();
+        }
+      });
+      final w = (120 * 2.625).round();
+      final h = (300 * 2.625).round();
+      // Sample center column across the entire height, especially around rect.top = 300 - 84.37 = 215.63dp (~566px).
+      final x = w ~/ 2;
+      int maxDelta = 0;
+      for (var y = 1; y < h - 1; y++) {
+        final i = (y * w + x) * 4;
+        final dr = (bytes!.getUint8(i) - 0x90).abs();
+        final dg = (bytes.getUint8(i + 1) - 0x94).abs();
+        final db = (bytes.getUint8(i + 2) - 0x9C).abs();
+        maxDelta = math.max(maxDelta, math.max(dr, math.max(dg, db)));
+      }
+      expect(maxDelta, lessThanOrEqualTo(1));
     });
   });
 
